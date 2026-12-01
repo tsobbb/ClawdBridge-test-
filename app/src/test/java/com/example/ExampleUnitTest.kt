@@ -2235,12 +2235,12 @@ class ExampleUnitTest {
         val rawHueDiff = kotlin.math.abs(c1Lch.h - c2Lch.h)
         val hueDiff = kotlin.math.min(rawHueDiff, 360f - rawHueDiff)
         assertTrue(
-            "Single-hue Black+Red uColor1 & uColor2 must separate in OKLCH hue/lightness (hueDiff=$hueDiff, dL=${kotlin.math.abs(c1Lch.l - c2Lch.l)})",
-            hueDiff >= 18f || kotlin.math.abs(c1Lch.l - c2Lch.l) >= 0.08f
+            "Single-hue Black+Red MUST NOT invent orange/magenta hue-shifts (hueDiff=$hueDiff, dL=${kotlin.math.abs(c1Lch.l - c2Lch.l)})",
+            hueDiff <= 12f && kotlin.math.abs(c1Lch.l - c2Lch.l) >= 0.12f
         )
         assertTrue("uColor1 and uColor2 must never collapse into identical colors", br5Color[1] != br5Color[2])
 
-        // 5. Tonal Oklab gradient stops keep pure crimson velvety instead of muddy sRGB brown
+        // 5. Tonal Oklab gradient stops keep pure crimson velvety instead of muddy sRGB brown, AND return 7 stops on monochrome
         val tonalStops = com.example.ui.theme.buildTonalOklabGradientStops(
             topDominant = androidx.compose.ui.graphics.Color(0xFFD91E2A),
             opposingAccent = androidx.compose.ui.graphics.Color(0xFFB5175B),
@@ -2251,6 +2251,13 @@ class ExampleUnitTest {
         tonalStops.forEach { stop ->
             assertTrue("Tonal crimson Oklab stops must stay red-dominant, not brown ($stop)", stop.red > stop.green * 1.35f)
         }
+        val monoTonalStops = com.example.ui.theme.buildTonalOklabGradientStops(
+            topDominant = androidx.compose.ui.graphics.Color(0xFF888888),
+            opposingAccent = androidx.compose.ui.graphics.Color(0xFF404040),
+            luminousEdge = androidx.compose.ui.graphics.Color(0xFFD4D4D4),
+            vibrancyFloat = 0.55f
+        )
+        assertEquals("Monochrome Tonal Oklab stops must also return all 7 stops", 7, monoTonalStops.size)
 
         // 6. Lissajous motion frames stay bounded and moving over time
         val fA = com.example.ui.theme.computeAppleLiquidMotionFrame(1.5f)
@@ -2259,5 +2266,93 @@ class ExampleUnitTest {
         assertTrue(kotlin.math.abs(fA.x1 - fB.x1) > 0.05f || kotlin.math.abs(fA.y1 - fB.y1) > 0.05f)
         assertTrue(kotlin.math.abs(fA.x2 - fB.x2) > 0.05f || kotlin.math.abs(fA.y2 - fB.y2) > 0.05f)
         assertTrue(listOf(fA.x0, fA.x1, fA.x2, fA.x3, fA.x4, fA.x5, fA.y0, fA.y1, fA.y2, fA.y3, fA.y4, fA.y5).all { kotlin.math.abs(it) <= 1.0f })
+    }
+
+    @Test
+    fun `verify all 4 gradient modes enforce zero invented hue-shift, bounded Blur pendulum, 4-layer twist, and 3x3 real Mesh Silk`() {
+        fun srgbLuma(c: androidx.compose.ui.graphics.Color): Float =
+            0.2126f * c.red + 0.7152f * c.green + 0.0722f * c.blue
+
+        // 1. Mode BLUR: scale breathing [1.12..1.26], pendulum tilt [-7..+7], NO 360 clockwise wheel
+        val blurAngles1 = mutableListOf<Float>()
+        for (step in 0..80) {
+            val frame = com.example.ui.theme.computeBlurMotionFrame(step * 0.5f)
+            assertTrue("Blur layer 1 scale must breathe within 1.12..1.26 (was ${frame.scale1})", frame.scale1 in 1.119f..1.261f)
+            assertTrue("Blur layer 2 scale must stay within 1.35..1.53 (was ${frame.scale2})", frame.scale2 in 1.35f..1.53f)
+            assertTrue("Blur layer 1 angle must stay within -7..+7 deg (was ${frame.angle1Deg})", frame.angle1Deg in -7.01f..7.01f)
+            assertTrue("Blur layer 2 angle must stay within -7..+7 deg (was ${frame.angle2Deg})", frame.angle2Deg in -7.01f..7.01f)
+            blurAngles1 += frame.angle1Deg
+        }
+        assertTrue("Pendulum must reverse direction (negative & positive angles)", blurAngles1.min() < -3f && blurAngles1.max() > 3f)
+
+        // 2. Mode APPLE_MUSIC: 4 multi-scale transforms + 2 moving vortex twist centers + contrastive cover blur map
+        val tw0 = com.example.ui.theme.computeAppleLiquidTwistMotion(0.5f)
+        val tw1 = com.example.ui.theme.computeAppleLiquidTwistMotion(4.5f)
+        assertEquals(4, tw0.layers.size)
+        assertTrue("Layer 2 orbital center must glide across elliptical orbit", kotlin.math.hypot(tw1.orbiter2Offset.x - tw0.orbiter2Offset.x, tw1.orbiter2Offset.y - tw0.orbiter2Offset.y) > 0.08f)
+        assertTrue("Vortex twist center 0 angle must evolve smoothly", kotlin.math.abs(tw1.twist0.angleRad - tw0.twist0.angleRad) > 0.2f)
+
+        // Contrastive blurred cover color map retains true black shadows and vivid red accents
+        val brMapIn = IntArray(64 * 64) { idx ->
+            if ((idx / 64) < 32) 0xFF000000.toInt() else 0xFFFF0000.toInt()
+        }
+        val brMapOut = com.example.media.ArtworkBlurHelper.buildContrastiveLiquidColorMapPixels(brMapIn, 64, 64)
+        val topBlackPx = brMapOut[2 * 64 + 32]
+        val botRedPx = brMapOut[61 * 64 + 32]
+        assertTrue("Top black region must remain deeply black (R=${(topBlackPx ushr 16) and 0xFF})", ((topBlackPx ushr 16) and 0xFF) < 16)
+        assertTrue("Bottom crimson region must remain vivid red (R=${(botRedPx ushr 16) and 0xFF}, G=${(botRedPx ushr 8) and 0xFF})", ((botRedPx ushr 16) and 0xFF) > 220 && ((botRedPx ushr 8) and 0xFF) < 20)
+
+        // 3. Mode MESH_SILK: real 3x3 sector grid preserves black corners & exact crimson hue (zero orange shift)
+        val realGrid9 = listOf(
+            "#050506", "#DC2626", "#08080A",
+            "#B91C1C", "#EF4444", "#991B1B",
+            "#040405", "#7F1D1D", "#060608"
+        )
+        val resolvedGrid9 = com.example.ui.theme.computeGridNinePalette(
+            isTrackActive = true,
+            gridColorsHex = realGrid9,
+            extendedFallback = emptyList(),
+            vibrancyFloat = 0.65f
+        )
+        assertEquals(9, resolvedGrid9.size)
+        assertTrue("Top-left black corner must remain deeply dark (luma=${srgbLuma(resolvedGrid9[0])})", srgbLuma(resolvedGrid9[0]) < 0.08f)
+        assertTrue("Bottom-right black corner must remain deeply dark (luma=${srgbLuma(resolvedGrid9[8])})", srgbLuma(resolvedGrid9[8]) < 0.08f)
+        assertTrue("Center crimson sector must stay red-dominant", resolvedGrid9[4].red > resolvedGrid9[4].green + 0.30f)
+
+        // Single-hue Black+Red across MeshSilkPalette & CloudPalette must NEVER invent orange/yellow/magenta hues
+        val singleRedMesh = com.example.ui.theme.computeMeshSilkPalette(
+            isTrackActive = true,
+            accentColorHex = "#E11D24",
+            accentColorsHex = listOf("#E11D24", "#08080A", "#991B1B"),
+            extendedColorsHex = listOf("#E11D24", "#991B1B", "#08080A"),
+            vibrancyFloat = 0.65f
+        )
+        val baseHue = com.example.ui.theme.ContrastGuard.rgbToOklch(0xE11D24).h
+        singleRedMesh.forEach { color ->
+            val lch = com.example.ui.theme.ContrastGuard.rgbToOklch(
+                (((color.red * 255f).toInt() shl 16) or ((color.green * 255f).toInt() shl 8) or (color.blue * 255f).toInt())
+            )
+            if (lch.c > 0.06f) {
+                val rawD = kotlin.math.abs(lch.h - baseHue)
+                val diff = kotlin.math.min(rawD, 360f - rawD)
+                assertTrue("MeshSilk single-hue red must not shift hue (diff=$diff)", diff <= 12f)
+            }
+        }
+        val singleRedClouds = com.example.ui.theme.computeCloudPalette(
+            isTrackActive = true,
+            accentColorHex = "#E11D24",
+            accentColorsHex = listOf("#E11D24", "#991B1B", "#7F1D1D"),
+            vibrancyFloat = 0.65f
+        )
+        val baseHslH = com.example.ui.theme.ContrastGuard.rgbToHsl(0xE11D24).h
+        singleRedClouds.forEach { color ->
+            val rgb = (((color.red * 255f).toInt() shl 16) or ((color.green * 255f).toInt() shl 8) or (color.blue * 255f).toInt())
+            val hsl = com.example.ui.theme.ContrastGuard.rgbToHsl(rgb)
+            if (hsl.s > 0.15f) {
+                val rawD = kotlin.math.abs(hsl.h - baseHslH)
+                val diff = kotlin.math.min(rawD, 360f - rawD)
+                assertTrue("CloudPalette must not inject +6deg hue shift (diff=$diff)", diff <= 4f)
+            }
+        }
     }
 }

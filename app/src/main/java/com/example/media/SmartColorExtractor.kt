@@ -524,9 +524,9 @@ object ArtworkBlurHelper {
     const val APPLE_BLUR_RADIUS = 7
     const val APPLE_BLUR_PASSES = 3
 
-    const val APPLE_LIQUID_MAP_SIZE = 128
-    const val APPLE_LIQUID_BLUR_RADIUS = 5
-    const val APPLE_LIQUID_BLUR_PASSES = 2
+    const val APPLE_LIQUID_MAP_SIZE = 160
+    const val APPLE_LIQUID_BLUR_RADIUS = 6
+    const val APPLE_LIQUID_BLUR_PASSES = 3
 
     /**
      * Pure-JVM clamped separable Float-space blur producing a smooth yet high-contrast
@@ -632,15 +632,18 @@ object ArtworkBlurHelper {
     }
 
     /**
-     * Prepares a 128x128 smooth, high-contrast ARGB_8888 cover map for AppleMusicCoverBackdrop's
-     * TileMode.MIRROR RuntimeShader. Preserves true #000000 shadows and bright/saturated highlights
-     * while dissolving sharp text and edges.
+     * Prepares a 160x160 pre-blurred, subtly saturated ARGB_8888 cover texture (no border padding)
+     * for AppleMusicCoverBackdrop's TileMode.MIRROR 4-layer + twist RuntimeShader.
+     * Preserves true #000000 shadows and real cover colors while dissolving sharp text and edges.
      */
     fun createContrastiveLiquidColorMap(
         source: Bitmap,
         size: Int = APPLE_LIQUID_MAP_SIZE,
         radius: Int = APPLE_LIQUID_BLUR_RADIUS,
         passes: Int = APPLE_LIQUID_BLUR_PASSES,
+        saturation: Float = 1.24f,
+        contrast: Float = 1.12f,
+        blackBias: Float = -6f,
         onStepCheck: (() -> Unit)? = null
     ): Bitmap {
         val safeSize = size.coerceIn(64, 256)
@@ -661,7 +664,21 @@ object ArtworkBlurHelper {
         val mapBmp = Bitmap.createBitmap(safeSize, safeSize, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(mapBmp)
         canvas.drawColor(android.graphics.Color.BLACK)
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+
+        val cm = ColorMatrix().apply { setSaturation(saturation.coerceIn(0.8f, 2.0f)) }
+        val tr = (1f - contrast) * 127.5f + blackBias
+        val contrastMatrix = ColorMatrix(
+            floatArrayOf(
+                contrast, 0f, 0f, 0f, tr,
+                0f, contrast, 0f, 0f, tr,
+                0f, 0f, contrast, 0f, tr,
+                0f, 0f, 0f, 1f, 0f
+            )
+        )
+        cm.postConcat(contrastMatrix)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+            colorFilter = ColorMatrixColorFilter(cm)
+        }
         canvas.drawBitmap(
             sw,
             Rect(cropLeft, cropTop, cropLeft + cropSide, cropTop + cropSide),
