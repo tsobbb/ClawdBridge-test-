@@ -524,13 +524,13 @@ object ArtworkBlurHelper {
     const val APPLE_BLUR_RADIUS = 7
     const val APPLE_BLUR_PASSES = 3
 
-    const val APPLE_LIQUID_MAP_SIZE = 160
-    const val APPLE_LIQUID_BLUR_RADIUS = 6
-    const val APPLE_LIQUID_BLUR_PASSES = 3
+    const val APPLE_LIQUID_MAP_SIZE = 64
+    const val APPLE_LIQUID_BLUR_RADIUS = 10
+    const val APPLE_LIQUID_BLUR_PASSES = 4
 
     /**
-     * Pure-JVM clamped separable Float-space blur producing a smooth yet high-contrast
-     * cover color map without lifting black points or adding baked low-res noise.
+     * Pure-JVM clamped separable Float-space blur producing an ultra-soft, noise-free
+     * cover color map without lifting black points or leaving recognizable contours.
      */
     fun buildContrastiveLiquidColorMapPixels(
         pixels: IntArray,
@@ -557,7 +557,7 @@ object ArtworkBlurHelper {
         val tmpG = FloatArray(len)
         val tmpB = FloatArray(len)
         val r = radius.coerceIn(1, 32)
-        val passCount = passes.coerceIn(1, 4)
+        val passCount = passes.coerceIn(1, 5)
         val invDiv = 1.0 / (r * 2 + 1)
 
         repeat(passCount) {
@@ -632,9 +632,9 @@ object ArtworkBlurHelper {
     }
 
     /**
-     * Prepares a 160x160 pre-blurred, subtly saturated ARGB_8888 cover texture (no border padding)
-     * for AppleMusicCoverBackdrop's TileMode.MIRROR 4-layer + twist RuntimeShader.
-     * Preserves true #000000 shadows and real cover colors while dissolving sharp text and edges.
+     * Prepares a 64x64 ultra-soft multi-pass blurred, subtly saturated ARGB_8888 cover texture (no noise, no padding)
+     * for AppleMusicCoverBackdrop's TileMode.MIRROR 4-layer + Gaussian twist RuntimeShader.
+     * Dissolves all faces, letters, and contours while preserving true #000000 shadows and real cover color masses.
      */
     fun createContrastiveLiquidColorMap(
         source: Bitmap,
@@ -646,7 +646,7 @@ object ArtworkBlurHelper {
         blackBias: Float = -6f,
         onStepCheck: (() -> Unit)? = null
     ): Bitmap {
-        val safeSize = size.coerceIn(64, 256)
+        val safeSize = size.coerceIn(48, 256)
         val sw = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O &&
             source.config == Bitmap.Config.HARDWARE
         ) {

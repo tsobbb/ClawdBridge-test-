@@ -2354,5 +2354,86 @@ class ExampleUnitTest {
                 assertTrue("CloudPalette must not inject +6deg hue shift (diff=$diff)", diff <= 4f)
             }
         }
+
+        // 4. Apple Liquid ultra-soft 64x64 color map completely dissolves fine faces/text/checkerboard details
+        assertEquals(64, com.example.media.ArtworkBlurHelper.APPLE_LIQUID_MAP_SIZE)
+        assertEquals(10, com.example.media.ArtworkBlurHelper.APPLE_LIQUID_BLUR_RADIUS)
+        assertEquals(4, com.example.media.ArtworkBlurHelper.APPLE_LIQUID_BLUR_PASSES)
+        val detailMapIn = IntArray(64 * 64) { idx ->
+            val x = idx % 64
+            val y = idx / 64
+            if (x in 16..47 && y in 16..47) {
+                // Fine 4x4 checkerboard simulating sharp eyes/letters inside cover center
+                if (((x / 4) + (y / 4)) % 2 == 0) 0xFFFFFFFF.toInt() else 0xFF101018.toInt()
+            } else {
+                0xFF220810.toInt()
+            }
+        }
+        val detailMapOut = com.example.media.ArtworkBlurHelper.buildContrastiveLiquidColorMapPixels(detailMapIn, 64, 64)
+        var centerMinR = 255
+        var centerMaxR = 0
+        for (y in 24..40) {
+            for (x in 24..40) {
+                val r = (detailMapOut[y * 64 + x] ushr 16) and 0xFF
+                if (r < centerMinR) centerMinR = r
+                if (r > centerMaxR) centerMaxR = r
+            }
+        }
+        assertTrue(
+            "64x64 4-pass r=10 color map must completely dissolve 4x4 high-frequency contours (spread=${centerMaxR - centerMinR})",
+            (centerMaxR - centerMinR) <= 18
+        )
+
+        // 5. Mode TONAL: extracts 4 real cover spatial zones (deepBase, upper, center, lower) with zero hue-shift & builds 9 Oklab stops
+        val multiZoneGrid = listOf(
+            androidx.compose.ui.graphics.Color(0xFF060608),
+            androidx.compose.ui.graphics.Color(0xFFD91E2A),
+            androidx.compose.ui.graphics.Color(0xFF1A1216),
+            androidx.compose.ui.graphics.Color(0xFF8C1420),
+            androidx.compose.ui.graphics.Color(0xFFE84A5F),
+            androidx.compose.ui.graphics.Color(0xFF451018),
+            androidx.compose.ui.graphics.Color(0xFF040406),
+            androidx.compose.ui.graphics.Color(0xFF6B1028),
+            androidx.compose.ui.graphics.Color(0xFF08080A)
+        )
+        val fourZones = com.example.ui.theme.selectTonalFourZoneColors(
+            gridColors = multiZoneGrid,
+            extendedColors = listOf(
+                androidx.compose.ui.graphics.Color(0xFF060608),
+                androidx.compose.ui.graphics.Color(0xFFD91E2A),
+                androidx.compose.ui.graphics.Color(0xFF6B1028)
+            ),
+            cloudColors = listOf(
+                androidx.compose.ui.graphics.Color(0xFFD91E2A),
+                androidx.compose.ui.graphics.Color(0xFF6B1028)
+            ),
+            isTrackActive = true
+        )
+        assertTrue("Tonal deepBase must stay deeply dark (luma=${srgbLuma(fourZones.deepBase)})", srgbLuma(fourZones.deepBase) < 0.05f)
+        assertTrue("Tonal upperTone must stay red-dominant", fourZones.upperTone.red > fourZones.upperTone.green * 2f)
+        assertTrue("Tonal centerAccent must preserve bright coral/red focal zone", fourZones.centerAccent.red > 0.75f)
+        assertTrue("Tonal lowerSecondary must preserve deep crimson/berry bottom zone", fourZones.lowerSecondary.red > fourZones.lowerSecondary.green * 2f)
+
+        val nineTonalStops = com.example.ui.theme.buildTonalOklabGradientStops(
+            topDominant = fourZones.upperTone,
+            opposingAccent = fourZones.lowerSecondary,
+            luminousEdge = fourZones.centerAccent,
+            vibrancyFloat = 0.65f,
+            deepBase = fourZones.deepBase,
+            centerAccent = fourZones.centerAccent
+        )
+        assertEquals(9, nineTonalStops.size)
+        nineTonalStops.drop(1).dropLast(1).forEach { stop ->
+            assertTrue("9-stop crimson Oklab gradient must stay red-dominant, not brown ($stop)", stop.red > stop.green * 1.25f)
+        }
+        val monoNineStops = com.example.ui.theme.buildTonalOklabGradientStops(
+            topDominant = androidx.compose.ui.graphics.Color(0xFF8A8A8A),
+            opposingAccent = androidx.compose.ui.graphics.Color(0xFF424242),
+            luminousEdge = androidx.compose.ui.graphics.Color(0xFFC8C8C8),
+            vibrancyFloat = 0.55f,
+            deepBase = androidx.compose.ui.graphics.Color(0xFF060709),
+            centerAccent = androidx.compose.ui.graphics.Color(0xFFB4B4B4)
+        )
+        assertEquals(9, monoNineStops.size)
     }
 }

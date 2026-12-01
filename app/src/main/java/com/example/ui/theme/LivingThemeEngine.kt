@@ -34,11 +34,14 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Paint
 import androidx.compose.ui.graphics.ShaderBrush
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
@@ -609,7 +612,7 @@ fun rememberLivingPaletteState(
         }
     }
 
-    // 3b. Real 160x160 pre-blurred, subtly saturated cover texture (no border padding) for AppleMusicCoverBackdrop
+    // 3b. Real 64x64 ultra-soft multi-pass blurred cover texture (no noise, no padding) for AppleMusicCoverBackdrop
     val liquidMapSatSteps = remember(clampedVibrancyFloat) {
         val sat = (1.14f + clampedVibrancyFloat * 0.28f).coerceIn(1.05f, 1.48f)
         (sat * 50f).roundToInt()
@@ -1560,11 +1563,10 @@ internal fun computeAppleLiquidTwistMotion(t: Float): AppleLiquidTwistMotionFram
 }
 
 /**
- * Real Apple Music 4-Layer + Dual-Center Vortex Twist AGSL shader (API 33+, renderScale = 1/4):
- *  - Samples the REAL pre-blurred 160x160 cover texture via BitmapShader(TileMode.MIRROR)
- *  - Deforms UV space smoothly around 2 drifting vortex twist centers ((1 - d/R)^2 * angle)
- *  - Composites 4 multi-scale projections (~1.25x, ~0.85x, ~0.55x, ~0.40x) using smooth wave & orbital masks
- *    so genuine blacks & vivid real cover hues stay rich without washing into flat gray or inventing colors
+ * Real Apple Music 4-Layer + Dual-Center Gaussian Vortex Twist AGSL shader (API 33+, renderScale = 1/4):
+ *  - Samples the ultra-soft 64x64 pre-blurred cover color map via BitmapShader(TileMode.MIRROR, FILTER_MODE_LINEAR)
+ *  - 100% float arithmetic (no half intermediates), zero branches, zero pow/sqrt, zero sharp radius cutoffs
+ *  - Smooth Gaussian twist falloff exp(-dot(d, d) / radiusSq) & smooth global C-infinity tone curve col / (1 + luma * k)
  */
 private const val APPLE_MUSIC_LIQUID_AGSL = """
 uniform shader uTex;
@@ -1579,63 +1581,62 @@ uniform float2 uOrb2;
 uniform float2 uOrb3;
 uniform float4 uTwist0;
 uniform float4 uTwist1;
-uniform float uMaxLuma;
+uniform float uLumaCompress;
 
 float2 applyTwist(float2 p, float4 tw) {
     float2 d = p - tw.xy;
-    float dist = length(d);
-    float falloff = max(0.0, 1.0 - dist / max(tw.z, 0.08));
-    float ang = falloff * falloff * tw.w;
+    float radiusSq = max(tw.z * tw.z, 0.001);
+    float falloff = exp(-dot(d, d) / radiusSq);
+    float ang = falloff * tw.w;
     float c = cos(ang);
     float s = sin(ang);
     return tw.xy + float2(d.x * c - d.y * s, d.x * s + d.y * c);
 }
 
-float3 sampleLayer(float2 pw, float4 tr) {
+float3 sampleLayer(float2 pw, float4 tr, float2 safeTex) {
     float2 rot = float2(pw.x * tr.z - pw.y * tr.w, pw.x * tr.w + pw.y * tr.z);
     float2 uvTex = rot + tr.xy;
-    return clamp(float3(uTex.eval(uvTex * uTexSize).rgb), float3(0.0), float3(1.0));
+    float3 rgb = float3(uTex.eval(uvTex * safeTex).rgb);
+    return clamp(rgb, float3(0.0), float3(1.0));
 }
 
 half4 main(float2 fragCoord) {
     float2 safeRes = max(uResolution, float2(1.0));
+    float2 safeTex = max(uTexSize, float2(1.0));
     float2 uv = fragCoord / safeRes;
-    float aspect = safeRes.x / safeRes.y;
+    float aspect = safeRes.x / max(safeRes.y, 1.0);
     float2 p = float2((uv.x - 0.5) * aspect, uv.y - 0.5);
 
-    // Dual-center vortex twist + gentle organic liquid ripple
+    // Dual-center Gaussian vortex twist + gentle organic liquid drift (all float precision)
     float2 pw = applyTwist(applyTwist(p, uTwist0), uTwist1);
     pw += float2(
-        sin(pw.y * 2.5 + uTime * 0.34) * 0.042,
-        cos(pw.x * 2.3 - uTime * 0.29) * 0.042
+        sin(pw.y * 2.4 + uTime * 0.34) * 0.045,
+        cos(pw.x * 2.2 - uTime * 0.29) * 0.045
     );
 
-    float3 s0 = sampleLayer(pw, uLayer0);
-    float3 s1 = sampleLayer(pw, uLayer1);
-    float3 s2 = sampleLayer(pw, uLayer2);
-    float3 s3 = sampleLayer(pw, uLayer3);
+    float3 s0 = sampleLayer(pw, uLayer0, safeTex);
+    float3 s1 = sampleLayer(pw, uLayer1, safeTex);
+    float3 s2 = sampleLayer(pw, uLayer2, safeTex);
+    float3 s3 = sampleLayer(pw, uLayer3, safeTex);
 
-    // Composite large base + counter-swaying medium layer through smooth wave mask (keeps deep blacks intact)
-    float waveMask = smoothstep(0.16, 0.84, 0.5 + 0.5 * sin(pw.x * 2.1 - pw.y * 1.8 + uTime * 0.30));
+    // Smooth wave blend preserving genuine blacks and vivid cover color masses
+    float waveMask = smoothstep(0.14, 0.86, 0.5 + 0.5 * sin(pw.x * 2.0 - pw.y * 1.7 + uTime * 0.30));
     float3 col = mix(s0, s1, waveMask * 0.64);
 
-    // Elliptical orbital projections 2 & 3 blend strictly inside their smooth radial spots
-    float env2 = smoothstep(0.68, 0.08, length(p - uOrb2)) * 0.72;
-    float env3 = smoothstep(0.56, 0.06, length(p - uOrb3)) * 0.62;
+    // Infinitely smooth Gaussian orbital spots (zero sqrt, zero hard circle boundary)
+    float2 d2 = p - uOrb2;
+    float2 d3 = p - uOrb3;
+    float env2 = clamp(exp(-dot(d2, d2) / 0.26) * 0.68, 0.0, 1.0);
+    float env3 = clamp(exp(-dot(d3, d3) / 0.20) * 0.58, 0.0, 1.0);
     col = mix(col, s2, env2);
     col = mix(col, s3, env3);
 
-    // Subtle luma legibility knee protecting white lyrics on bright artwork without dulling saturated tones
-    float luma = dot(col, float3(0.2126, 0.7152, 0.0722));
-    if (luma > uMaxLuma && luma > 0.001) {
-        float knee = uMaxLuma * 0.66;
-        float excess = luma - knee;
-        float head = max(uMaxLuma - knee, 0.08);
-        float target = knee + head * (excess / (excess + head * 0.60));
-        col *= (target / luma);
-    }
+    // Infinitely smooth branch-free brightness protection (eliminates jagged step cutouts)
+    float luma = max(dot(col, float3(0.2126, 0.7152, 0.0722)), 0.0);
+    col = col / (1.0 + luma * max(uLumaCompress, 0.0));
+    col = clamp(col, float3(0.0), float3(1.0));
 
-    return half4(clamp(half3(col), half3(0.0), half3(1.0)), half(1.0));
+    return half4(half3(col), half(1.0));
 }
 """
 
@@ -1684,13 +1685,27 @@ internal fun AppleMusicCoverBackdrop(
             null
         }
     }
-    val shaderBrush = remember(runtimeShader) {
-        runtimeShader?.let { ShaderBrush(it) }
+    val shaderPaint = remember(runtimeShader) {
+        runtimeShader?.let { rs ->
+            Paint().apply {
+                filterQuality = FilterQuality.High
+                asFrameworkPaint().apply {
+                    isFilterBitmap = true
+                    isAntiAlias = true
+                    isDither = true
+                    shader = rs
+                }
+            }
+        }
     }
     val bitmapShader = remember(colorMap) {
         colorMap?.let {
             runCatching {
-                BitmapShader(it, Shader.TileMode.MIRROR, Shader.TileMode.MIRROR)
+                BitmapShader(it, Shader.TileMode.MIRROR, Shader.TileMode.MIRROR).apply {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        filterMode = BitmapShader.FILTER_MODE_LINEAR
+                    }
+                }
             }.getOrNull()
         }
     }
@@ -1726,11 +1741,11 @@ internal fun AppleMusicCoverBackdrop(
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             !shaderFailed &&
             runtimeShader != null &&
-            shaderBrush != null &&
+            shaderPaint != null &&
             colorMap != null &&
             bitmapShader != null
         ) {
-            // Render real-artwork 4-layer + 2-twist AGSL shader at renderScale = 1/4 on GPU
+            // Render ultra-soft 4-layer + Gaussian-twist AGSL shader at renderScale = 1/4 with bilinear filtering
             Canvas(
                 modifier = Modifier
                     .align(Alignment.TopStart)
@@ -1748,7 +1763,7 @@ internal fun AppleMusicCoverBackdrop(
                 val t = tState.value
                 val motion = computeAppleLiquidTwistMotion(t)
                 val v = palette.vibrancyFloat.coerceIn(0f, 1f)
-                val maxLuma = if (preferLightBackdrop) 0.86f else (0.66f + v * 0.14f).coerceIn(0.62f, 0.80f)
+                val lumaCompress = if (preferLightBackdrop) 0.14f else (0.42f - v * 0.14f).coerceIn(0.24f, 0.45f)
 
                 val drawn = try {
                     runtimeShader.setInputShader("uTex", bitmapShader)
@@ -1773,8 +1788,10 @@ internal fun AppleMusicCoverBackdrop(
                         "uTwist1",
                         motion.twist1.cx, motion.twist1.cy, motion.twist1.radius, motion.twist1.angleRad
                     )
-                    runtimeShader.setFloatUniform("uMaxLuma", maxLuma)
-                    drawRect(brush = shaderBrush)
+                    runtimeShader.setFloatUniform("uLumaCompress", lumaCompress)
+                    drawIntoCanvas { canvas ->
+                        canvas.drawRect(0f, 0f, w, h, shaderPaint)
+                    }
                     true
                 } catch (_: Throwable) {
                     shaderFailed = true
@@ -1785,12 +1802,13 @@ internal fun AppleMusicCoverBackdrop(
                 }
             }
         } else if (colorMapImage != null) {
-            // API < 33 fallback: 4 multi-scale counter-swaying & orbiting pre-blurred cover projections
+            // API < 33 fallback: 4 multi-scale counter-swaying & orbiting ultra-soft color map projections
             val baseSize = maxDp(maxWidth, maxHeight) * 1.15f
             Image(
                 bitmap = colorMapImage,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
+                filterQuality = FilterQuality.High,
                 modifier = Modifier
                     .align(Alignment.Center)
                     .requiredSize(baseSize)
@@ -1807,6 +1825,7 @@ internal fun AppleMusicCoverBackdrop(
                 bitmap = colorMapImage,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
+                filterQuality = FilterQuality.High,
                 modifier = Modifier
                     .align(Alignment.Center)
                     .requiredSize(baseSize)
@@ -1824,6 +1843,7 @@ internal fun AppleMusicCoverBackdrop(
                 bitmap = colorMapImage,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
+                filterQuality = FilterQuality.High,
                 modifier = Modifier
                     .align(Alignment.Center)
                     .requiredSize(baseSize * 0.72f)
@@ -2058,30 +2078,177 @@ internal fun BlurredCoverBackdrop(
     }
 }
 
+internal data class TonalFourZoneColors(
+    val deepBase: Color,
+    val upperTone: Color,
+    val centerAccent: Color,
+    val lowerSecondary: Color
+)
+
 /**
- * Builds perceptual Oklab-interpolated stops from clean deep cover shadows to saturated accents
- * so transitions (especially crimson/red) never turn muddy brown in gamma sRGB.
+ * Selects 4 distinct REAL colors from spatial cover zones (no invented hue-shifts):
+ *  - deepBase: darkest shadow anchor of the cover
+ *  - upperTone: richest real color from the top cover row (grid[0..2])
+ *  - centerAccent: richest real accent from the center cover row (grid[3..5])
+ *  - lowerSecondary: richest real color from the bottom cover row (grid[6..8]) or secondary cover tone
+ */
+internal fun selectTonalFourZoneColors(
+    gridColors: List<Color>,
+    extendedColors: List<Color>,
+    cloudColors: List<Color>,
+    isTrackActive: Boolean
+): TonalFourZoneColors {
+    if (!isTrackActive) {
+        return TonalFourZoneColors(
+            deepBase = Color(0xFF060A10),
+            upperTone = Color(0xFF144B43),
+            centerAccent = Color(0xFF214A88),
+            lowerSecondary = Color(0xFF251E4C)
+        )
+    }
+
+    fun luma(c: Color): Float = 0.2126f * c.red + 0.7152f * c.green + 0.0722f * c.blue
+    fun pickRichest(zone: List<Color>, fallback: Color): Color {
+        if (zone.isEmpty()) return fallback
+        val visible = zone.filter { luma(it) >= 0.05f }
+        val pool = visible.ifEmpty { zone }
+        return pool.maxByOrNull { c ->
+            val lch = ContrastGuard.rgbToOklch(c.toRgb24())
+            lch.c * 2.2f + luma(c) * 0.35f
+        } ?: fallback
+    }
+
+    val allCandidates = gridColors + extendedColors
+    val darkestRaw = allCandidates.minByOrNull { luma(it) } ?: extendedColors.getOrElse(0) { Color(0xFF07080B) }
+    val darkLch = ContrastGuard.rgbToOklch(darkestRaw.toRgb24())
+    val deepBase = if (darkLch.c < 0.025f) {
+        Color(0xFF06070B)
+    } else {
+        ContrastGuard.oklchToRgb(
+            l = darkLch.l.coerceIn(0.08f, 0.14f),
+            c = darkLch.c.coerceAtMost(0.07f),
+            h = darkLch.h
+        ).toComposeColor()
+    }
+
+    val fallbackUpper = extendedColors.getOrElse(1) { cloudColors.getOrElse(0) { Color(0xFF242834) } }
+    val fallbackCenter = extendedColors.getOrElse(4) { extendedColors.getOrElse(1) { fallbackUpper } }
+    val fallbackLower = extendedColors.getOrElse(2) { cloudColors.getOrElse(1) { fallbackUpper } }
+
+    val upperRow = gridColors.take(3)
+    val centerRow = listOfNotNull(gridColors.getOrNull(4), gridColors.getOrNull(3), gridColors.getOrNull(5))
+    val lowerRow = gridColors.drop(6).take(3)
+
+    val upperTone = pickRichest(upperRow, fallbackUpper).let { picked ->
+        if (luma(picked) < 0.05f) fallbackUpper else picked
+    }
+    val centerAccent = pickRichest(centerRow, fallbackCenter).let { picked ->
+        if (luma(picked) < 0.05f) fallbackCenter else picked
+    }
+    val lowerSecondary = pickRichest(lowerRow, fallbackLower).let { picked ->
+        if (luma(picked) < 0.05f) fallbackLower else picked
+    }
+
+    return TonalFourZoneColors(
+        deepBase = deepBase,
+        upperTone = upperTone,
+        centerAccent = centerAccent,
+        lowerSecondary = lowerSecondary
+    )
+}
+
+/**
+ * Builds perceptual Oklab-interpolated stops across 4 real cover zones (deepBase -> upperTone -> centerAccent -> lowerSecondary)
+ * without invented hue-shifts or muddy gamma sRGB brown transitions.
  */
 internal fun buildTonalOklabGradientStops(
     topDominant: Color,
     opposingAccent: Color,
     luminousEdge: Color,
-    vibrancyFloat: Float
+    vibrancyFloat: Float,
+    deepBase: Color? = null,
+    centerAccent: Color? = null
 ): List<Color> {
     val v = vibrancyFloat.coerceIn(0f, 1f)
     val domLch = ContrastGuard.rgbToOklch(topDominant.toRgb24())
+    val ctrColor = centerAccent ?: luminousEdge
+    val ctrLch = ContrastGuard.rgbToOklch(ctrColor.toRgb24())
     val oppLch = ContrastGuard.rgbToOklch(opposingAccent.toRgb24())
-    val isMono = domLch.c < 0.03f && oppLch.c < 0.03f
+    val baseColor = deepBase ?: topDominant
+    val baseLch = ContrastGuard.rgbToOklch(baseColor.toRgb24())
+    val isMono = domLch.c < 0.03f && oppLch.c < 0.03f && (centerAccent == null || ctrLch.c < 0.03f)
 
     if (isMono) {
+        return if (deepBase != null || centerAccent != null) {
+            listOf(
+                Color(0xFF060709),
+                Color(0xFF101319),
+                Color(0xFF1E222B),
+                Color(0xFF2B303C),
+                Color(0xFF383F4D),
+                Color(0xFF282D38),
+                Color(0xFF1A1D25),
+                Color(0xFF0E1015),
+                Color(0xFF060709)
+            )
+        } else {
+            listOf(
+                Color(0xFF060709),
+                Color(0xFF14161D),
+                Color(0xFF282C36),
+                Color(0xFF343A46),
+                Color(0xFF20242E),
+                Color(0xFF12141B),
+                Color(0xFF060709)
+            )
+        }
+    }
+
+    if (deepBase != null && centerAccent != null) {
+        val baseStop = if (baseLch.c < 0.025f) {
+            Color(0xFF06070A)
+        } else {
+            ContrastGuard.oklchToRgb(
+                l = (0.10f + v * 0.04f).coerceIn(0.09f, 0.15f),
+                c = baseLch.c.coerceAtMost(0.075f),
+                h = baseLch.h
+            ).toComposeColor()
+        }
+
+        val upperStop = ContrastGuard.oklchToRgb(
+            l = (domLch.l.coerceIn(0.24f, 0.42f) + v * 0.08f).coerceIn(0.24f, 0.48f),
+            c = (max(domLch.c, 0.09f) * (0.86f + v * 0.24f)).coerceIn(0.08f, 0.23f),
+            h = if (domLch.c >= 0.03f) domLch.h else ctrLch.h
+        ).toComposeColor()
+
+        val centerStop = ContrastGuard.oklchToRgb(
+            l = (0.34f + v * 0.15f).coerceIn(0.32f, 0.52f),
+            c = (max(ctrLch.c, 0.12f) * (0.88f + v * 0.24f)).coerceIn(0.11f, 0.25f),
+            h = if (ctrLch.c >= 0.03f) ctrLch.h else domLch.h
+        ).toComposeColor()
+
+        val lowerStop = ContrastGuard.oklchToRgb(
+            l = (oppLch.l.coerceIn(0.24f, 0.40f) + v * 0.08f).coerceIn(0.22f, 0.46f),
+            c = (max(oppLch.c, 0.10f) * (0.84f + v * 0.24f)).coerceIn(0.09f, 0.23f),
+            h = if (oppLch.c >= 0.03f) oppLch.h else ctrLch.h
+        ).toComposeColor()
+
+        val tailStop = ContrastGuard.oklchToRgb(
+            l = 0.11f,
+            c = oppLch.c.coerceAtMost(0.065f),
+            h = if (oppLch.c >= 0.03f) oppLch.h else baseLch.h
+        ).toComposeColor()
+
         return listOf(
-            Color(0xFF060709),
-            Color(0xFF14161D),
-            Color(0xFF282C36),
-            Color(0xFF343A46),
-            Color(0xFF20242E),
-            Color(0xFF12141B),
-            Color(0xFF060709)
+            baseStop,
+            ContrastGuard.oklabLerpColor(baseStop, upperStop, 0.55f),
+            upperStop,
+            ContrastGuard.oklabLerpColor(upperStop, centerStop, 0.52f),
+            centerStop,
+            ContrastGuard.oklabLerpColor(centerStop, lowerStop, 0.50f),
+            lowerStop,
+            ContrastGuard.oklabLerpColor(lowerStop, tailStop, 0.55f),
+            tailStop
         )
     }
 
@@ -2140,32 +2307,38 @@ private fun TonalAtmosphericBackdrop(
         val h = size.height
         if (w <= 0f || h <= 0f) return@Canvas
 
-        // 12-second smooth harmonic cycle (frozen automatically when dynamicBackgroundEnabled == false)
+        // 14-second calm harmonic breathing cycle (frozen automatically when motion is disabled)
         val t = palette.bgTimeSecondsState.value
-        val omega = (2f * PI.toFloat()) / 12f
+        val omega = (2f * PI.toFloat()) / 14f
         val phase = t * omega
-        val clouds = palette.cloudColorStates
-        val ext = palette.extendedColorStates
+        val gridColors = palette.gridColorStates.map { it.value }
+        val extColors = palette.extendedColorStates.map { it.value }
+        val cloudColors = palette.cloudColorStates.map { it.value }
         val scalars = ContrastGuard.computeVibrancyScalars(palette.vibrancyFloat)
-        val intensity = (if (palette.isTrackActive) 1.0f else 0.80f) * scalars.tonalMixMultiplier
+        val intensity = (if (palette.isTrackActive) 1.0f else 0.82f) * scalars.tonalMixMultiplier
 
-        val topDominant = ext[1].value
-        val opposingAccent = ext[2].value
-        val luminousEdge = clouds[2].value
+        val zones = selectTonalFourZoneColors(
+            gridColors = gridColors,
+            extendedColors = extColors,
+            cloudColors = cloudColors,
+            isTrackActive = palette.isTrackActive
+        )
 
         val oklabStops = buildTonalOklabGradientStops(
-            topDominant = topDominant,
-            opposingAccent = opposingAccent,
-            luminousEdge = luminousEdge,
-            vibrancyFloat = palette.vibrancyFloat
+            topDominant = zones.upperTone,
+            opposingAccent = zones.lowerSecondary,
+            luminousEdge = zones.centerAccent,
+            vibrancyFloat = palette.vibrancyFloat,
+            deepBase = zones.deepBase,
+            centerAccent = zones.centerAccent
         )
 
         val startOffset = Offset(
-            x = w * (0.14f + 0.16f * sin(phase)),
-            y = h * (0.04f + 0.10f * cos(phase * 0.8f))
+            x = w * (0.12f + 0.14f * sin(phase)),
+            y = h * (0.04f + 0.09f * cos(phase * 0.8f))
         )
         val endOffset = Offset(
-            x = w * (0.88f - 0.16f * cos(phase * 0.9f)),
+            x = w * (0.88f - 0.14f * cos(phase * 0.9f)),
             y = h * (0.96f - 0.08f * sin(phase))
         )
 
@@ -2173,43 +2346,60 @@ private fun TonalAtmosphericBackdrop(
             brush = Brush.linearGradient(
                 colorStops = arrayOf(
                     0.00f to oklabStops[0],
-                    0.18f to oklabStops[1],
-                    0.38f to oklabStops[2],
-                    0.56f to oklabStops[3],
-                    0.74f to oklabStops[4],
-                    0.88f to oklabStops[5],
-                    1.00f to oklabStops[6]
+                    0.13f to oklabStops[1],
+                    0.28f to oklabStops[2],
+                    0.42f to oklabStops[3],
+                    0.56f to oklabStops[4],
+                    0.70f to oklabStops[5],
+                    0.82f to oklabStops[6],
+                    0.92f to oklabStops[7],
+                    1.00f to oklabStops[8]
                 ),
                 start = startOffset,
                 end = endOffset
             )
         )
 
-        // Upper dominant soft radial wash strictly in real cover hue
+        // Cloud 1: Upper zone atmospheric glow with slow horizontal drift & breath
+        val breathUpper = 0.78f + 0.22f * ((sin(phase * 0.95f) + 1f) * 0.5f)
         drawSoftCloud(
             center = Offset(
-                w * (0.34f + 0.22f * sin(phase)),
-                h * (0.24f + 0.10f * cos(phase))
+                w * (0.32f + 0.20f * sin(phase * 0.85f)),
+                h * (0.20f + 0.08f * cos(phase * 0.75f))
             ),
-            radius = max(w, h) * 0.72f,
+            radius = max(w, h) * 0.74f,
             color = oklabStops[2],
-            alpha = (0.38f * intensity).coerceIn(0.16f, 0.58f),
-            scaleX = 1.28f,
-            scaleY = 0.92f
+            alpha = (0.36f * intensity * breathUpper).coerceIn(0.14f, 0.52f),
+            scaleX = 1.32f,
+            scaleY = 0.90f
         )
 
-        // Opposing diagonal breathing bloom strictly in real cover hue
-        val counterBreath = 0.64f + 0.36f * ((sin(phase + 2.1f) + 1f) * 0.5f)
+        // Cloud 2: Center focal accent cloud drifting along gentle mid-screen figure-eight
+        val breathCenter = 0.74f + 0.26f * ((cos(phase * 1.1f + 1.3f) + 1f) * 0.5f)
         drawSoftCloud(
             center = Offset(
-                w * (0.68f - 0.24f * cos(phase)),
-                h * (0.72f - 0.12f * sin(phase))
+                w * (0.54f + 0.18f * cos(phase * 0.72f + 0.8f)),
+                h * (0.48f + 0.11f * sin(phase * 0.92f + 0.5f))
             ),
-            radius = max(w, h) * 0.64f,
+            radius = max(w, h) * 0.68f,
             color = oklabStops[4],
-            alpha = (0.34f * intensity * counterBreath).coerceIn(0.14f, 0.54f),
-            scaleX = 1.16f,
-            scaleY = 1.04f
+            alpha = (0.38f * intensity * breathCenter).coerceIn(0.15f, 0.54f),
+            scaleX = 1.14f,
+            scaleY = 1.18f
+        )
+
+        // Cloud 3: Lower secondary depth bloom breathing in counter-phase
+        val breathLower = 0.72f + 0.28f * ((sin(phase * 0.88f + 2.5f) + 1f) * 0.5f)
+        drawSoftCloud(
+            center = Offset(
+                w * (0.68f - 0.22f * cos(phase * 0.80f)),
+                h * (0.76f - 0.10f * sin(phase * 0.90f))
+            ),
+            radius = max(w, h) * 0.72f,
+            color = oklabStops[6],
+            alpha = (0.34f * intensity * breathLower).coerceIn(0.14f, 0.50f),
+            scaleX = 1.24f,
+            scaleY = 0.96f
         )
 
         // 1:1 native TPDF micro-dither eliminating smooth Oklab gradient banding on OLED
