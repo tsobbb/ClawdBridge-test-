@@ -150,6 +150,17 @@ enum class LyricsCoverAccentTone(val id: String, val label: String) {
     }
 }
 
+enum class LyricsReadabilityGuard(val id: String, val label: String) {
+    AUTO("auto", "Авто"),
+    SOFT("soft", "Мягкая"),
+    OFF("off", "Выкл");
+
+    companion object {
+        fun fromId(id: String?): LyricsReadabilityGuard =
+            entries.firstOrNull { it.id == id } ?: AUTO
+    }
+}
+
 enum class LyricsTextAlign(val id: String, val label: String) {
     LEFT("left", "Слева"),
     CENTER("center", "По центру");
@@ -224,6 +235,7 @@ data class PlayerStyleConfig(
     val lyricsGradientShimmerEnabled: Boolean = false,
     val lyricsGradientSpeed: Float = 1.0f,
     val lyricsAdaptiveContrastEnabled: Boolean = true,
+    val lyricsReadabilityGuard: LyricsReadabilityGuard = LyricsReadabilityGuard.AUTO,
     val lyricsDarkTextThreshold: Float = 0.48f
 ) {
     companion object {
@@ -385,6 +397,7 @@ object MediaBridgeStateHolder {
     private const val KEY_PLAYER_LYRICS_GRADIENT_SHIMMER = "player_lyrics_gradient_shimmer"
     private const val KEY_PLAYER_LYRICS_GRADIENT_SPEED = "player_lyrics_gradient_speed"
     private const val KEY_PLAYER_LYRICS_ADAPTIVE_CONTRAST = "player_lyrics_adaptive_contrast"
+    private const val KEY_PLAYER_LYRICS_READABILITY_GUARD = "player_lyrics_readability_guard"
     private const val KEY_PLAYER_LYRICS_DARK_THRESHOLD = "player_lyrics_dark_threshold"
     const val MIN_SYNC_OFFSET_MS = -2000
     const val MAX_SYNC_OFFSET_MS = 2000
@@ -506,6 +519,7 @@ object MediaBridgeStateHolder {
                     KEY_PLAYER_LYRICS_GRADIENT_SHIMMER,
                     KEY_PLAYER_LYRICS_GRADIENT_SPEED,
                     KEY_PLAYER_LYRICS_ADAPTIVE_CONTRAST,
+                    KEY_PLAYER_LYRICS_READABILITY_GUARD,
                     KEY_PLAYER_LYRICS_DARK_THRESHOLD -> {
                         _playerStyleConfig.value = readPlayerStyle(prefs)
                     }
@@ -526,6 +540,12 @@ object MediaBridgeStateHolder {
     }
 
     private fun readPlayerStyle(sp: SharedPreferences): PlayerStyleConfig {
+        val adaptiveEnabled = sp.getBoolean(KEY_PLAYER_LYRICS_ADAPTIVE_CONTRAST, true)
+        val readabilityGuard = if (sp.contains(KEY_PLAYER_LYRICS_READABILITY_GUARD)) {
+            LyricsReadabilityGuard.fromId(sp.getString(KEY_PLAYER_LYRICS_READABILITY_GUARD, null))
+        } else {
+            if (adaptiveEnabled) LyricsReadabilityGuard.AUTO else LyricsReadabilityGuard.OFF
+        }
         return PlayerStyleConfig(
             coverStyle = PlayerCoverStyle.fromId(sp.getString(KEY_PLAYER_COVER_STYLE, null)),
             titleAlignment = PlayerTitleAlignment.fromId(sp.getString(KEY_PLAYER_TITLE_ALIGN, null)),
@@ -544,7 +564,8 @@ object MediaBridgeStateHolder {
             lyricsCustomColorsHex = parseCustomColorsPref(sp.getString(KEY_PLAYER_LYRICS_CUSTOM_COLORS, null)),
             lyricsGradientShimmerEnabled = sp.getBoolean(KEY_PLAYER_LYRICS_GRADIENT_SHIMMER, false),
             lyricsGradientSpeed = sp.getFloat(KEY_PLAYER_LYRICS_GRADIENT_SPEED, 1.0f).coerceIn(0.25f, 2.5f),
-            lyricsAdaptiveContrastEnabled = sp.getBoolean(KEY_PLAYER_LYRICS_ADAPTIVE_CONTRAST, true),
+            lyricsAdaptiveContrastEnabled = readabilityGuard != LyricsReadabilityGuard.OFF,
+            lyricsReadabilityGuard = readabilityGuard,
             lyricsDarkTextThreshold = sp.getFloat(KEY_PLAYER_LYRICS_DARK_THRESHOLD, 0.48f).coerceIn(0.15f, 0.85f)
         )
     }
@@ -581,7 +602,16 @@ object MediaBridgeStateHolder {
     }
 
     fun updatePlayerStyle(transform: (PlayerStyleConfig) -> PlayerStyleConfig) {
-        val rawNext = transform(_playerStyleConfig.value)
+        val prev = _playerStyleConfig.value
+        val rawNext = transform(prev)
+        val syncedGuard = when {
+            rawNext.lyricsReadabilityGuard != prev.lyricsReadabilityGuard -> rawNext.lyricsReadabilityGuard
+            rawNext.lyricsAdaptiveContrastEnabled != prev.lyricsAdaptiveContrastEnabled -> {
+                if (rawNext.lyricsAdaptiveContrastEnabled) LyricsReadabilityGuard.AUTO else LyricsReadabilityGuard.OFF
+            }
+            else -> rawNext.lyricsReadabilityGuard
+        }
+        val syncedAdaptive = syncedGuard != LyricsReadabilityGuard.OFF
         val next = rawNext.copy(
             lyricsCustomColorsHex = rawNext.lyricsCustomColorsHex
                 .map { it.trim() }
@@ -589,6 +619,8 @@ object MediaBridgeStateHolder {
                 .take(3)
                 .ifEmpty { PlayerStyleConfig.DEFAULT_CUSTOM_LYRICS_COLORS },
             lyricsGradientSpeed = rawNext.lyricsGradientSpeed.coerceIn(0.25f, 2.5f),
+            lyricsReadabilityGuard = syncedGuard,
+            lyricsAdaptiveContrastEnabled = syncedAdaptive,
             lyricsDarkTextThreshold = rawNext.lyricsDarkTextThreshold.coerceIn(0.15f, 0.85f)
         )
         _playerStyleConfig.value = next
@@ -612,6 +644,7 @@ object MediaBridgeStateHolder {
             ?.putBoolean(KEY_PLAYER_LYRICS_GRADIENT_SHIMMER, next.lyricsGradientShimmerEnabled)
             ?.putFloat(KEY_PLAYER_LYRICS_GRADIENT_SPEED, next.lyricsGradientSpeed)
             ?.putBoolean(KEY_PLAYER_LYRICS_ADAPTIVE_CONTRAST, next.lyricsAdaptiveContrastEnabled)
+            ?.putString(KEY_PLAYER_LYRICS_READABILITY_GUARD, next.lyricsReadabilityGuard.id)
             ?.putFloat(KEY_PLAYER_LYRICS_DARK_THRESHOLD, next.lyricsDarkTextThreshold)
             ?.apply()
     }
@@ -630,6 +663,7 @@ object MediaBridgeStateHolder {
                 lyricsGradientShimmerEnabled = false,
                 lyricsGradientSpeed = 1.0f,
                 lyricsAdaptiveContrastEnabled = true,
+                lyricsReadabilityGuard = LyricsReadabilityGuard.AUTO,
                 lyricsDarkTextThreshold = 0.48f
             )
         }

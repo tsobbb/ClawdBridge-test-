@@ -2586,4 +2586,119 @@ class ExampleUnitTest {
         assertTrue("Pure Black & Apple Music text gradients must differ", pureBlackGrad.colors != appleGrad.colors)
         assertEquals(androidx.compose.ui.graphics.Color.White, pureBlackGrad.colors.first())
     }
+
+    @Test
+    fun `verify WCAG readability guard, inactive contrast floor, multi-stop glowColors, and clean dark halo`() {
+        val redBackdropColor = androidx.compose.ui.graphics.Color(0xFFDC2626)
+
+        // 1. Red-on-Red under AUTO readability guard lifts contrast so active & inactive text don't merge into crimson backdrop
+        val redAuto = com.example.ui.components.resolveLyricsPalette(
+            styleConfig = com.example.state.PlayerStyleConfig(
+                backgroundMode = com.example.state.PlayerBackgroundMode.GRADIENT,
+                lyricsColorMode = com.example.state.LyricsColorMode.CUSTOM,
+                lyricsCustomColorsHex = listOf("#EF4444", "#B91C1C"),
+                lyricsReadabilityGuard = com.example.state.LyricsReadabilityGuard.AUTO,
+                lyricsAdaptiveContrastEnabled = true
+            ),
+            hasMedia = true,
+            accentColorHex = "#DC2626",
+            accentColorsHex = listOf("#DC2626", "#991B1B"),
+            extendedColorsHex = listOf("#DC2626", "#991B1B"),
+            playerAccent = redBackdropColor,
+            dot1 = redBackdropColor,
+            dot2 = androidx.compose.ui.graphics.Color(0xFFEF4444),
+            dot3 = androidx.compose.ui.graphics.Color(0xFF991B1B),
+            backgroundStyle = com.example.state.BackgroundStyle.MESH_SILK,
+            backdropMeanLuminance = 0.24f,
+            backdropBrightFraction = 0.15f,
+            backdropPeakLuminance = 0.45f
+        )
+        val rawRedWcag = com.example.ui.components.computeWcagContrastRatio(
+            androidx.compose.ui.graphics.Color(0xFFEF4444),
+            redBackdropColor
+        )
+        val guardedRedWcag = com.example.ui.components.computeWcagContrastRatio(
+            redAuto.primaryColor,
+            androidx.compose.ui.graphics.Color(0xFF9E1B1B) // scrim-weighted red surface
+        )
+        assertTrue(
+            "AUTO guard must substantially improve contrast vs raw red-on-red (raw=$rawRedWcag, guarded=$guardedRedWcag)",
+            guardedRedWcag > rawRedWcag + 1.5f
+        )
+        assertTrue(
+            "Inactive lines on vivid red backdrop must raise opacity floor or bright tint (alpha=${redAuto.inactiveMinAlpha})",
+            redAuto.inactiveMinAlpha >= 0.30f &&
+                com.example.ui.components.computeWcagContrastRatio(redAuto.inactiveColor, androidx.compose.ui.graphics.Color(0xFF9E1B1B)) >= 3.5f
+        )
+
+        // 2. OFF guard preserves raw user custom hexes without modification
+        val redOff = com.example.ui.components.resolveLyricsPalette(
+            styleConfig = com.example.state.PlayerStyleConfig(
+                backgroundMode = com.example.state.PlayerBackgroundMode.GRADIENT,
+                lyricsColorMode = com.example.state.LyricsColorMode.CUSTOM,
+                lyricsCustomColorsHex = listOf("#EF4444", "#B91C1C"),
+                lyricsReadabilityGuard = com.example.state.LyricsReadabilityGuard.OFF,
+                lyricsAdaptiveContrastEnabled = false
+            ),
+            hasMedia = true,
+            accentColorHex = "#DC2626",
+            accentColorsHex = listOf("#DC2626"),
+            extendedColorsHex = listOf("#DC2626"),
+            playerAccent = redBackdropColor,
+            dot1 = redBackdropColor,
+            dot2 = redBackdropColor,
+            dot3 = redBackdropColor,
+            backgroundStyle = com.example.state.BackgroundStyle.MESH_SILK,
+            backdropMeanLuminance = 0.24f,
+            backdropBrightFraction = 0.15f,
+            backdropPeakLuminance = 0.45f
+        )
+        assertEquals(androidx.compose.ui.graphics.Color(0xFFEF4444), redOff.primaryColor)
+
+        // 3. Gradient text produces matching multi-stop neon glowColors (zero muddy white single tint)
+        val neonGrad = com.example.ui.components.resolveLyricsPalette(
+            styleConfig = com.example.state.PlayerStyleConfig(
+                backgroundMode = com.example.state.PlayerBackgroundMode.GRADIENT,
+                lyricsColorMode = com.example.state.LyricsColorMode.CUSTOM,
+                lyricsCustomColorsHex = listOf("#38BDF8", "#A855F7", "#F472B6")
+            ),
+            hasMedia = false,
+            accentColorHex = "#38BDF8",
+            accentColorsHex = emptyList(),
+            extendedColorsHex = emptyList(),
+            playerAccent = androidx.compose.ui.graphics.Color(0xFF38BDF8),
+            dot1 = androidx.compose.ui.graphics.Color(0xFF0A0D14),
+            dot2 = androidx.compose.ui.graphics.Color(0xFF0A0D14),
+            dot3 = androidx.compose.ui.graphics.Color(0xFF0A0D14),
+            backgroundStyle = com.example.state.BackgroundStyle.APPLE_MUSIC,
+            backdropMeanLuminance = 0.08f,
+            backdropBrightFraction = 0f,
+            backdropPeakLuminance = 0.14f
+        )
+        assertEquals(3, neonGrad.glowColors.size)
+        assertTrue("First and third neon glow stops must retain cyan vs pink chroma", neonGrad.glowColors[0] != neonGrad.glowColors[2])
+        assertTrue("Neon cyan glow stop must remain cyan-dominant", neonGrad.glowColors[0].blue > neonGrad.glowColors[0].red + 0.15f)
+
+        // 4. Dark/black text suppresses muddy white blotch (glowAlphaMultiplier <= 0.25f)
+        val darkAuto = com.example.ui.components.resolveLyricsPalette(
+            styleConfig = com.example.state.PlayerStyleConfig(
+                lyricsColorMode = com.example.state.LyricsColorMode.AUTO_CONTRAST,
+                lyricsDarkTextThreshold = 0.48f
+            ),
+            hasMedia = true,
+            accentColorHex = "#F8FAFC",
+            accentColorsHex = listOf("#FFFFFF", "#E2E8F0"),
+            extendedColorsHex = listOf("#FFFFFF", "#E2E8F0"),
+            playerAccent = androidx.compose.ui.graphics.Color(0xFFCBD5E1),
+            dot1 = androidx.compose.ui.graphics.Color.White,
+            dot2 = androidx.compose.ui.graphics.Color(0xFFE2E8F0),
+            dot3 = androidx.compose.ui.graphics.Color(0xFFCBD5E1),
+            backgroundStyle = com.example.state.BackgroundStyle.APPLE_MUSIC,
+            backdropMeanLuminance = 0.86f,
+            backdropBrightFraction = 0.92f,
+            backdropPeakLuminance = 0.98f
+        )
+        assertTrue("Light cover must trigger dark obsidian text", darkAuto.isDarkText)
+        assertTrue("Dark text must suppress white glow smudge (was ${darkAuto.glowAlphaMultiplier})", darkAuto.glowAlphaMultiplier <= 0.22f)
+    }
 }

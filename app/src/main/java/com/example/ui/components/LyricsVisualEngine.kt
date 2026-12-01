@@ -71,6 +71,7 @@ import com.example.model.NowPlayingData
 import com.example.state.BackgroundStyle
 import com.example.state.LyricsColorMode
 import com.example.state.LyricsCoverAccentTone
+import com.example.state.LyricsReadabilityGuard
 import com.example.state.PlayerBackgroundMode
 import com.example.state.PlayerStyleConfig
 import com.example.ui.theme.ContrastGuard
@@ -90,6 +91,7 @@ import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
@@ -101,7 +103,10 @@ data class ResolvedLyricsPalette(
     val primaryColor: Color,
     val glowColor: Color,
     val glowAlphaMultiplier: Float,
-    val backdropLightnessScore: Float
+    val backdropLightnessScore: Float,
+    val glowColors: List<Color> = listOf(glowColor),
+    val inactiveColor: Color = primaryColor,
+    val inactiveMinAlpha: Float = 0.30f
 ) {
     companion object {
         val DEFAULT_WHITE = ResolvedLyricsPalette(
@@ -111,12 +116,15 @@ data class ResolvedLyricsPalette(
             primaryColor = Color.White,
             glowColor = Color.White,
             glowAlphaMultiplier = 1f,
-            backdropLightnessScore = 0.18f
+            backdropLightnessScore = 0.18f,
+            glowColors = listOf(Color.White),
+            inactiveColor = Color.White,
+            inactiveMinAlpha = 0.30f
         )
     }
 }
 
-private val DEEP_OBSIDIAN_TEXT = Color(0xFF0A0C10)
+private val DEEP_OBSIDIAN_TEXT = Color(0xFF0C0C0E)
 
 internal fun Color.toRgbInt(): Int {
     val r = (red * 255f).roundToInt().coerceIn(0, 255)
@@ -139,6 +147,200 @@ internal fun Color.toHex6(): String {
 
 internal fun relativeLuminance(color: Color): Float {
     return (0.2126f * color.red + 0.7152f * color.green + 0.0722f * color.blue).coerceIn(0f, 1f)
+}
+
+private fun srgbChannelToLinear(c: Float): Float {
+    val v = c.coerceIn(0f, 1f)
+    return if (v <= 0.04045f) v / 12.92f else ((v + 0.055f) / 1.055f).pow(2.4f)
+}
+
+internal fun wcagRelativeLuminance(color: Color): Float {
+    val r = srgbChannelToLinear(color.red)
+    val g = srgbChannelToLinear(color.green)
+    val b = srgbChannelToLinear(color.blue)
+    return (0.2126f * r + 0.7152f * g + 0.0722f * b).coerceIn(0f, 1f)
+}
+
+internal fun computeWcagContrastRatio(c1: Color, c2: Color): Float {
+    val l1 = wcagRelativeLuminance(c1)
+    val l2 = wcagRelativeLuminance(c2)
+    val lighter = max(l1, l2)
+    val darker = min(l1, l2)
+    return ((lighter + 0.05f) / (darker + 0.05f)).coerceIn(1f, 21f)
+}
+
+private fun alphaBlendOver(fg: Color, alpha: Float, bg: Color): Color {
+    val a = alpha.coerceIn(0f, 1f)
+    return Color(
+        red = bg.red * (1f - a) + fg.red * a,
+        green = bg.green * (1f - a) + fg.green * a,
+        blue = bg.blue * (1f - a) + fg.blue * a,
+        alpha = 1f
+    )
+}
+
+private fun estimateActiveBackdropColors(
+    backgroundMode: PlayerBackgroundMode,
+    backgroundStyle: BackgroundStyle,
+    hasMedia: Boolean,
+    prefersDarkText: Boolean,
+    dot1: Color,
+    dot2: Color,
+    dot3: Color,
+    backdropMeanLuminance: Float,
+    backdropPeakLuminance: Float,
+    paletteHexes: List<String>,
+    appleLiquidPalette: List<Color>,
+    meshSilkPalette: List<Color>,
+    gridNinePalette: List<Color>,
+    tonalStops: List<Color>,
+    cloudPalette: List<Color>
+): List<Color> {
+    if (!hasMedia) {
+        return listOf(Color(0xFF0A0D14), Color(0xFF141824))
+    }
+    if (backgroundMode == PlayerBackgroundMode.SOLID) {
+        return listOf(lerp(Color(0xFF06080C), dot1, 0.38f), Color(0xFF07090E))
+    }
+    if (backgroundMode == PlayerBackgroundMode.GRADIENT && backgroundStyle == BackgroundStyle.PURE_BLACK) {
+        return listOf(Color(0xFF040507), Color(0xFF090B10))
+    }
+
+    val rawSamples = when {
+        backgroundMode == PlayerBackgroundMode.BLUR -> {
+            val coverCols = paletteHexes.mapNotNull { hex ->
+                val rgb = ContrastGuard.parseHexRgb(hex, -1)
+                if (rgb == -1) null else rgb.rgbToComposeColor()
+            }
+            (cloudPalette + coverCols + listOf(dot1, dot2, dot3)).distinctBy { it.toRgbInt() }
+        }
+        backgroundStyle == BackgroundStyle.APPLE_MUSIC -> {
+            val limit = if (prefersDarkText) 5 else 4
+            (appleLiquidPalette.drop(1).take(limit - 1) + listOf(dot1, dot2)).distinctBy { it.toRgbInt() }
+        }
+        backgroundStyle == BackgroundStyle.MESH_SILK -> {
+            val limit = if (prefersDarkText) 5 else 4
+            val gridPick = if (prefersDarkText) gridNinePalette.take(6) else gridNinePalette.take(3)
+            (meshSilkPalette.drop(1).take(limit - 1) + gridPick + listOf(dot1, dot2)).distinctBy { it.toRgbInt() }
+        }
+        backgroundStyle == BackgroundStyle.TONAL -> {
+            (tonalStops.drop(1).take(4) + listOf(dot1, dot2, dot3)).distinctBy { it.toRgbInt() }
+        }
+        else -> listOf(dot1, dot2, dot3)
+    }.ifEmpty { listOf(dot1, dot2, dot3) }
+
+    // Effective scrim darkening in lyrics mode: minimal when dark text is active, ~28% otherwise
+    val effectiveScrim = if (prefersDarkText) 0.08f else 0.28f
+    val scrimmed = rawSamples.map { lerp(it, Color(0xFF06080C), effectiveScrim) }
+
+    val meanC = lerp(
+        Color(backdropMeanLuminance.coerceIn(0f, 1f), backdropMeanLuminance.coerceIn(0f, 1f), backdropMeanLuminance.coerceIn(0f, 1f)),
+        Color(0xFF06080C),
+        effectiveScrim
+    )
+    return if (prefersDarkText || backdropMeanLuminance >= 0.42f) {
+        val peakC = lerp(
+            Color(backdropPeakLuminance.coerceIn(0f, 1f), backdropPeakLuminance.coerceIn(0f, 1f), backdropPeakLuminance.coerceIn(0f, 1f)),
+            Color(0xFF06080C),
+            effectiveScrim * 0.7f
+        )
+        (scrimmed + listOf(meanC, peakC)).take(10)
+    } else {
+        (scrimmed + listOf(meanC)).take(8)
+    }
+}
+
+private fun ensureContrastOklch(
+    candidate: Color,
+    backdropSamples: List<Color>,
+    minContrast: Float,
+    preferDark: Boolean,
+    allowPolarityFlip: Boolean = true
+): Color {
+    if (backdropSamples.isEmpty()) return candidate
+    fun worstWcag(c: Color): Float = backdropSamples.minOf { bg -> computeWcagContrastRatio(c, bg) }
+
+    if (worstWcag(candidate) >= minContrast) return candidate
+
+    val lch = ContrastGuard.rgbToOklch(candidate.toRgbInt())
+    val baseChroma = lch.c
+
+    // 1. Search dark direction (preserving real hue while deepening luminance toward #0C0C0E)
+    var bestPassingDark: Color? = null
+    var bestDarkAny: Color = DEEP_OBSIDIAN_TEXT
+    var bestDarkWcag = worstWcag(DEEP_OBSIDIAN_TEXT)
+    val startDarkL = min(lch.l, 0.42f)
+    for (step in 0..14) {
+        val t = step / 14f
+        val tryL = (startDarkL * (1f - t) + 0.06f * t).coerceIn(0.06f, 0.45f)
+        val chromaScale = if (tryL < 0.24f) ((tryL - 0.06f) / 0.18f).coerceIn(0.15f, 1f) else 1f
+        val c = if (step == 14) {
+            DEEP_OBSIDIAN_TEXT
+        } else {
+            ContrastGuard.oklchToRgb(tryL, baseChroma * chromaScale, lch.h).rgbToComposeColor()
+        }
+        val wcag = worstWcag(c)
+        if (wcag >= minContrast && bestPassingDark == null) {
+            bestPassingDark = c
+            break
+        }
+        if (wcag > bestDarkWcag) {
+            bestDarkWcag = wcag
+            bestDarkAny = c
+        }
+    }
+
+    // 2. Search bright direction (preserving real hue while lifting OKLCH lightness toward crisp light tint / white)
+    var bestPassingLight: Color? = null
+    var bestLightAny: Color = Color.White
+    var bestLightWcag = worstWcag(Color.White)
+    val startLightL = max(lch.l, 0.56f)
+    for (step in 0..14) {
+        val t = step / 14f
+        val tryL = (startLightL + (0.985f - startLightL) * t).coerceIn(0.52f, 0.99f)
+        val chromaScale = if (tryL > 0.80f) (1f - (tryL - 0.80f) / 0.20f).coerceIn(0.12f, 1f) else 1.05f
+        val c = if (step == 14) {
+            Color.White
+        } else {
+            ContrastGuard.oklchToRgb(tryL, (baseChroma * chromaScale).coerceAtMost(0.32f), lch.h).rgbToComposeColor()
+        }
+        val wcag = worstWcag(c)
+        if (wcag >= minContrast && bestPassingLight == null) {
+            bestPassingLight = c
+            break
+        }
+        if (wcag > bestLightWcag) {
+            bestLightWcag = wcag
+            bestLightAny = c
+        }
+    }
+
+    return if (preferDark) {
+        when {
+            bestPassingDark != null -> bestPassingDark
+            allowPolarityFlip && bestPassingLight != null -> bestPassingLight
+            !allowPolarityFlip || bestDarkWcag >= bestLightWcag -> bestDarkAny
+            else -> bestLightAny
+        }
+    } else {
+        when {
+            bestPassingLight != null -> bestPassingLight
+            allowPolarityFlip && bestPassingDark != null && bestLightWcag < 2.6f -> bestPassingDark
+            else -> bestLightAny
+        }
+    }
+}
+
+private fun boostNeonGlowColor(color: Color): Color {
+    val lch = ContrastGuard.rgbToOklch(color.toRgbInt())
+    if (lch.c < 0.03f) {
+        val liftedL = max(lch.l, 0.84f).coerceAtMost(0.98f)
+        return ContrastGuard.oklchToRgb(liftedL, lch.c, lch.h).rgbToComposeColor()
+    }
+    // Pure neon boost in OKLCH without mixing white haze
+    val targetL = (lch.l + 0.08f).coerceIn(0.60f, 0.88f)
+    val targetC = (lch.c * 1.18f).coerceIn(0.10f, 0.37f)
+    return ContrastGuard.oklchToRgb(targetL, targetC, lch.h).rgbToComposeColor()
 }
 
 /**
@@ -370,51 +572,124 @@ internal fun resolveLyricsPalette(
     )
     val threshold = styleConfig.lyricsDarkTextThreshold.coerceIn(0.15f, 0.85f)
     val prefersDarkOnBackdrop = lightnessScore >= threshold
-    val adaptiveContrast = styleConfig.lyricsAdaptiveContrastEnabled
+    val effectiveGuard = if (!styleConfig.lyricsAdaptiveContrastEnabled &&
+        styleConfig.lyricsReadabilityGuard == LyricsReadabilityGuard.AUTO
+    ) {
+        LyricsReadabilityGuard.OFF
+    } else {
+        styleConfig.lyricsReadabilityGuard
+    }
+    val adaptiveContrast = effectiveGuard != LyricsReadabilityGuard.OFF
+    val targetWcagContrast = when (effectiveGuard) {
+        LyricsReadabilityGuard.AUTO -> 4.5f
+        LyricsReadabilityGuard.SOFT -> 3.2f
+        LyricsReadabilityGuard.OFF -> 1.0f
+    }
 
-    fun buildBacklightGlowColor(primary: Color, isDark: Boolean): Pair<Color, Float> {
+    val backdropSamples = rememberBackdropSamplesForResolution(
+        backgroundMode = styleConfig.backgroundMode,
+        backgroundStyle = backgroundStyle,
+        hasMedia = hasMedia,
+        prefersDarkText = prefersDarkOnBackdrop,
+        dot1 = dot1,
+        dot2 = dot2,
+        dot3 = dot3,
+        backdropMeanLuminance = backdropMeanLuminance,
+        backdropPeakLuminance = backdropPeakLuminance,
+        paletteHexes = paletteHexes,
+        appleLiquidPalette = appleLiquidPalette,
+        meshSilkPalette = meshSilkPalette,
+        gridNinePalette = gridNinePalette,
+        tonalStops = tonalStops,
+        cloudPalette = cloudPalette
+    )
+
+    fun buildGlowPalette(colors: List<Color>, isDark: Boolean): Triple<List<Color>, Color, Float> {
         return if (isDark) {
-            // Delicate luminous/colored halo for black text — prevents muddy gray edge artifacts
-            val tint = if (hasMedia) lerp(playerAccent, Color.White, 0.52f) else Color.White
-            tint to 0.54f
+            // Crisp subtle ambient rim tinted softly to backdrop average — zero dirty white haze behind black letters
+            val avgBg = if (backdropSamples.isNotEmpty()) {
+                val r = backdropSamples.map { it.red }.average().toFloat()
+                val g = backdropSamples.map { it.green }.average().toFloat()
+                val b = backdropSamples.map { it.blue }.average().toFloat()
+                Color(r, g, b, 1f)
+            } else {
+                Color(0xFFE5E7EB)
+            }
+            val cleanRim = lerp(avgBg, Color(0xFFF8FAFC), 0.16f)
+            Triple(listOf(cleanRim), cleanRim, 0.16f)
         } else {
-            val glow = lerp(primary, Color.White, 0.35f)
-            glow to 1f
+            val isPureWhitePalette = colors.all {
+                it.red > 0.94f && it.green > 0.94f && it.blue > 0.94f
+            }
+            if (isPureWhitePalette) {
+                Triple(listOf(Color.White), Color.White, 1.0f)
+            } else {
+                val neonStops = colors.map(::boostNeonGlowColor)
+                Triple(neonStops, neonStops.first(), 0.92f)
+            }
         }
     }
 
     fun guardColorForBackdrop(raw: Color, forceDark: Boolean? = null): Color {
-        val hsl = ContrastGuard.rgbToHsl(raw.toRgbInt())
-        val targetDark = forceDark ?: (adaptiveContrast && prefersDarkOnBackdrop)
-        return if (targetDark) {
-            if (hsl.s < 0.12f) {
-                DEEP_OBSIDIAN_TEXT
-            } else {
-                ContrastGuard.hslToRgb(
-                    h = hsl.h,
-                    s = hsl.s.coerceIn(0.35f, 0.85f),
-                    l = hsl.l.coerceIn(0.06f, 0.22f)
-                ).rgbToComposeColor()
-            }
-        } else if (adaptiveContrast) {
-            // Guard against ultra-dark text disappearing on dark backgrounds
-            val minL = if (lightnessScore < 0.28f) 0.64f else 0.54f
-            if (hsl.l < minL) {
-                ContrastGuard.hslToRgb(
-                    h = hsl.h,
-                    s = if (hsl.s < 0.08f) 0f else hsl.s.coerceIn(0.45f, 0.90f),
-                    l = minL.coerceAtLeast(hsl.l)
-                ).rgbToComposeColor()
-            } else {
-                raw
-            }
-        } else {
-            raw
+        if (!adaptiveContrast) return raw
+        val targetDark = forceDark ?: prefersDarkOnBackdrop
+        val minReq = if (forceDark == null) targetWcagContrast else targetWcagContrast
+        return ensureContrastOklch(
+            candidate = raw,
+            backdropSamples = backdropSamples,
+            minContrast = minReq,
+            preferDark = targetDark
+        )
+    }
+
+    fun computeInactiveReadability(
+        activeColors: List<Color>,
+        isDark: Boolean
+    ): Pair<Color, Float> {
+        val baseCandidate = activeColors.maxByOrNull { c ->
+            backdropSamples.minOfOrNull { bg -> computeWcagContrastRatio(c, bg) } ?: 4.5f
+        } ?: activeColors.firstOrNull() ?: Color.White
+
+        if (!adaptiveContrast) {
+            return baseCandidate to 0.30f
         }
+
+        val guardedInactive = ensureContrastOklch(
+            candidate = baseCandidate,
+            backdropSamples = backdropSamples,
+            minContrast = if (effectiveGuard == LyricsReadabilityGuard.AUTO) 4.5f else 3.2f,
+            preferDark = isDark
+        )
+        val minBlendedTarget = if (effectiveGuard == LyricsReadabilityGuard.AUTO) 2.30f else 1.85f
+        val maxFloorAlpha = if (effectiveGuard == LyricsReadabilityGuard.AUTO) 0.58f else 0.46f
+        var floorAlpha = 0.30f
+        while (floorAlpha < maxFloorAlpha) {
+            val worstBlended = backdropSamples.minOfOrNull { bg ->
+                computeWcagContrastRatio(alphaBlendOver(guardedInactive, floorAlpha, bg), bg)
+            } ?: 4.5f
+            if (worstBlended >= minBlendedTarget) break
+            floorAlpha = (floorAlpha + 0.06f).coerceAtMost(maxFloorAlpha)
+        }
+        return guardedInactive to floorAlpha
     }
 
     return when (styleConfig.lyricsColorMode) {
         LyricsColorMode.WHITE -> {
+            // Classic White stays pure white on active lines; only lift inactive alpha floor if backdrop is very bright/vivid
+            val whiteInactiveAlpha = if (!adaptiveContrast) {
+                0.30f
+            } else {
+                var a = 0.30f
+                val maxA = if (effectiveGuard == LyricsReadabilityGuard.AUTO) 0.52f else 0.42f
+                while (a < maxA) {
+                    val worst = backdropSamples.minOfOrNull { bg ->
+                        computeWcagContrastRatio(alphaBlendOver(Color.White, a, bg), bg)
+                    } ?: 4.5f
+                    if (worst >= 2.0f) break
+                    a = (a + 0.06f).coerceAtMost(maxA)
+                }
+                a
+            }
             ResolvedLyricsPalette(
                 colors = listOf(Color.White),
                 isGradient = false,
@@ -422,22 +697,42 @@ internal fun resolveLyricsPalette(
                 primaryColor = Color.White,
                 glowColor = Color.White,
                 glowAlphaMultiplier = 1f,
-                backdropLightnessScore = lightnessScore
+                backdropLightnessScore = lightnessScore,
+                glowColors = listOf(Color.White),
+                inactiveColor = Color.White,
+                inactiveMinAlpha = whiteInactiveAlpha
             )
         }
 
         LyricsColorMode.AUTO_CONTRAST -> {
-            val useDark = prefersDarkOnBackdrop
-            val textColor = if (useDark) DEEP_OBSIDIAN_TEXT else Color.White
-            val (glowColor, glowMul) = buildBacklightGlowColor(textColor, useDark)
+            val initialColor = if (prefersDarkOnBackdrop) DEEP_OBSIDIAN_TEXT else Color.White
+            val textColor = if (adaptiveContrast) {
+                val darkWcag = backdropSamples.minOfOrNull { computeWcagContrastRatio(DEEP_OBSIDIAN_TEXT, it) } ?: 12f
+                val whiteWcag = backdropSamples.minOfOrNull { computeWcagContrastRatio(Color.White, it) } ?: 12f
+                val chosen = initialColor
+                val chosenWcag = if (chosen == DEEP_OBSIDIAN_TEXT) darkWcag else whiteWcag
+                when {
+                    chosenWcag >= targetWcagContrast -> chosen
+                    darkWcag > whiteWcag -> DEEP_OBSIDIAN_TEXT
+                    else -> Color.White
+                }
+            } else {
+                initialColor
+            }
+            val useDark = relativeLuminance(textColor) < 0.30f
+            val (glowCols, glowCol, glowMul) = buildGlowPalette(listOf(textColor), useDark)
+            val (inactiveCol, inactiveFloor) = computeInactiveReadability(listOf(textColor), useDark)
             ResolvedLyricsPalette(
                 colors = listOf(textColor),
                 isGradient = false,
                 isDarkText = useDark,
                 primaryColor = textColor,
-                glowColor = glowColor,
+                glowColor = glowCol,
                 glowAlphaMultiplier = glowMul,
-                backdropLightnessScore = lightnessScore
+                backdropLightnessScore = lightnessScore,
+                glowColors = glowCols,
+                inactiveColor = inactiveCol,
+                inactiveMinAlpha = inactiveFloor
             )
         }
 
@@ -462,34 +757,40 @@ internal fun resolveLyricsPalette(
 
             val vibrantCandidate = (listOf(playerAccent) + coverCandidates).maxByOrNull { c ->
                 val hsl = ContrastGuard.rgbToHsl(c.toRgbInt())
-                hsl.s * 1.4f + (1f - abs(hsl.l - 0.62f)) * 0.5f
+                val wcagBonus = if (adaptiveContrast) {
+                    (backdropSamples.minOfOrNull { computeWcagContrastRatio(c, it) } ?: 4.5f).coerceAtMost(6f) * 0.18f
+                } else {
+                    0f
+                }
+                hsl.s * 1.35f + (1f - abs(hsl.l - 0.62f)) * 0.45f + wcagBonus
             } ?: playerAccent
 
             val chosenRaw = when (styleConfig.lyricsCoverAccentTone) {
-                LyricsCoverAccentTone.DARK -> darkCandidate
+                LyricsCoverAccentTone.DARK -> {
+                    if (adaptiveContrast) guardColorForBackdrop(darkCandidate, forceDark = true) else darkCandidate
+                }
                 LyricsCoverAccentTone.VIBRANT -> {
-                    if (adaptiveContrast && prefersDarkOnBackdrop) {
-                        guardColorForBackdrop(vibrantCandidate, forceDark = true)
-                    } else {
-                        guardColorForBackdrop(vibrantCandidate, forceDark = false)
-                    }
+                    guardColorForBackdrop(vibrantCandidate, forceDark = prefersDarkOnBackdrop)
                 }
                 LyricsCoverAccentTone.AUTO -> {
-                    if (prefersDarkOnBackdrop) darkCandidate else guardColorForBackdrop(vibrantCandidate, forceDark = false)
+                    val base = if (prefersDarkOnBackdrop) darkCandidate else vibrantCandidate
+                    guardColorForBackdrop(base, forceDark = prefersDarkOnBackdrop)
                 }
             }
-            val isDark = styleConfig.lyricsCoverAccentTone == LyricsCoverAccentTone.DARK ||
-                (styleConfig.lyricsCoverAccentTone == LyricsCoverAccentTone.AUTO && prefersDarkOnBackdrop) ||
-                relativeLuminance(chosenRaw) < 0.28f
-            val (glowColor, glowMul) = buildBacklightGlowColor(chosenRaw, isDark)
+            val isDark = relativeLuminance(chosenRaw) < 0.28f
+            val (glowCols, glowCol, glowMul) = buildGlowPalette(listOf(chosenRaw), isDark)
+            val (inactiveCol, inactiveFloor) = computeInactiveReadability(listOf(chosenRaw), isDark)
             ResolvedLyricsPalette(
                 colors = listOf(chosenRaw),
                 isGradient = false,
                 isDarkText = isDark,
                 primaryColor = chosenRaw,
-                glowColor = glowColor,
+                glowColor = glowCol,
                 glowAlphaMultiplier = glowMul,
-                backdropLightnessScore = lightnessScore
+                backdropLightnessScore = lightnessScore,
+                glowColors = glowCols,
+                inactiveColor = inactiveCol,
+                inactiveMinAlpha = inactiveFloor
             )
         }
 
@@ -511,41 +812,53 @@ internal fun resolveLyricsPalette(
 
             val isPureBlackGradient = styleConfig.backgroundMode == PlayerBackgroundMode.GRADIENT &&
                 backgroundStyle == BackgroundStyle.PURE_BLACK
-            val darkStops = !isPureBlackGradient && adaptiveContrast && prefersDarkOnBackdrop
+            val gradWcagTarget = if (effectiveGuard == LyricsReadabilityGuard.AUTO) 3.4f else 2.8f
             val adjustedStops = rawStops.map { stop ->
                 when {
                     isPureBlackGradient -> stop
-                    darkStops -> {
-                        val hsl = ContrastGuard.rgbToHsl(stop.toRgbInt())
-                        ContrastGuard.hslToRgb(
-                            h = hsl.h,
-                            s = if (hsl.s < 0.08f) 0f else hsl.s.coerceIn(0.45f, 0.90f),
-                            l = (0.08f + hsl.l * 0.24f).coerceIn(0.08f, 0.32f)
-                        ).rgbToComposeColor()
+                    !adaptiveContrast -> stop
+                    prefersDarkOnBackdrop -> {
+                        val darkBase = ContrastGuard.oklchToRgb(0.24f, 0.14f, ContrastGuard.rgbToOklch(stop.toRgbInt()).h).rgbToComposeColor()
+                        ensureContrastOklch(
+                            candidate = darkBase,
+                            backdropSamples = backdropSamples,
+                            minContrast = gradWcagTarget,
+                            preferDark = true,
+                            allowPolarityFlip = false
+                        )
                     }
-                    adaptiveContrast -> {
-                        val hsl = ContrastGuard.rgbToHsl(stop.toRgbInt())
-                        ContrastGuard.hslToRgb(
-                            h = hsl.h,
-                            s = if (hsl.s < 0.08f) 0f else hsl.s.coerceIn(0.50f, 0.92f),
-                            l = (0.58f + hsl.l * 0.36f).coerceIn(0.60f, 0.88f)
+                    else -> {
+                        val liftedBase = ContrastGuard.oklchToRgb(
+                            l = max(0.70f, ContrastGuard.rgbToOklch(stop.toRgbInt()).l),
+                            c = ContrastGuard.rgbToOklch(stop.toRgbInt()).c,
+                            h = ContrastGuard.rgbToOklch(stop.toRgbInt()).h
                         ).rgbToComposeColor()
+                        ensureContrastOklch(
+                            candidate = liftedBase,
+                            backdropSamples = backdropSamples,
+                            minContrast = gradWcagTarget,
+                            preferDark = false,
+                            allowPolarityFlip = false
+                        )
                     }
-                    else -> stop
                 }
             }
             val avgLum = adjustedStops.map { relativeLuminance(it) }.average().toFloat()
             val isDark = avgLum < 0.28f
             val primary = adjustedStops.first()
-            val (glowColor, glowMul) = buildBacklightGlowColor(primary, isDark)
+            val (glowCols, glowCol, glowMul) = buildGlowPalette(adjustedStops, isDark)
+            val (inactiveCol, inactiveFloor) = computeInactiveReadability(adjustedStops, isDark)
             ResolvedLyricsPalette(
                 colors = adjustedStops,
                 isGradient = true,
                 isDarkText = isDark,
                 primaryColor = primary,
-                glowColor = glowColor,
+                glowColor = glowCol,
                 glowAlphaMultiplier = glowMul,
-                backdropLightnessScore = lightnessScore
+                backdropLightnessScore = lightnessScore,
+                glowColors = glowCols,
+                inactiveColor = inactiveCol,
+                inactiveMinAlpha = inactiveFloor
             )
         }
 
@@ -560,22 +873,12 @@ internal fun resolveLyricsPalette(
 
             val adjustedStops = if (adaptiveContrast) {
                 parsedStops.map { raw ->
-                    val rawLum = relativeLuminance(raw)
-                    // Keep explicit near-black or near-white user choices faithful, only lift mid-dark hues on dark backdrops
-                    val isExplicitBlack = rawLum < 0.05f
-                    val isExplicitWhite = rawLum > 0.88f
-                    when {
-                        isExplicitBlack || isExplicitWhite -> raw
-                        prefersDarkOnBackdrop && rawLum > 0.65f -> {
-                            val hsl = ContrastGuard.rgbToHsl(raw.toRgbInt())
-                            ContrastGuard.hslToRgb(hsl.h, hsl.s.coerceIn(0.45f, 0.90f), 0.28f).rgbToComposeColor()
-                        }
-                        !prefersDarkOnBackdrop && rawLum < 0.18f -> {
-                            val hsl = ContrastGuard.rgbToHsl(raw.toRgbInt())
-                            ContrastGuard.hslToRgb(hsl.h, hsl.s.coerceIn(0.45f, 0.90f), 0.62f).rgbToComposeColor()
-                        }
-                        else -> raw
-                    }
+                    ensureContrastOklch(
+                        candidate = raw,
+                        backdropSamples = backdropSamples,
+                        minContrast = targetWcagContrast,
+                        preferDark = prefersDarkOnBackdrop
+                    )
                 }
             } else {
                 parsedStops
@@ -584,19 +887,57 @@ internal fun resolveLyricsPalette(
             val avgLum = adjustedStops.map { relativeLuminance(it) }.average().toFloat()
             val isDark = avgLum < 0.26f
             val primary = adjustedStops.first()
-            val (glowColor, glowMul) = buildBacklightGlowColor(primary, isDark)
+            val (glowCols, glowCol, glowMul) = buildGlowPalette(adjustedStops, isDark)
+            val (inactiveCol, inactiveFloor) = computeInactiveReadability(adjustedStops, isDark)
             ResolvedLyricsPalette(
                 colors = adjustedStops,
                 isGradient = adjustedStops.size >= 2,
                 isDarkText = isDark,
                 primaryColor = primary,
-                glowColor = glowColor,
+                glowColor = glowCol,
                 glowAlphaMultiplier = glowMul,
-                backdropLightnessScore = lightnessScore
+                backdropLightnessScore = lightnessScore,
+                glowColors = glowCols,
+                inactiveColor = inactiveCol,
+                inactiveMinAlpha = inactiveFloor
             )
         }
     }
 }
+
+private fun rememberBackdropSamplesForResolution(
+    backgroundMode: PlayerBackgroundMode,
+    backgroundStyle: BackgroundStyle,
+    hasMedia: Boolean,
+    prefersDarkText: Boolean,
+    dot1: Color,
+    dot2: Color,
+    dot3: Color,
+    backdropMeanLuminance: Float,
+    backdropPeakLuminance: Float,
+    paletteHexes: List<String>,
+    appleLiquidPalette: List<Color>,
+    meshSilkPalette: List<Color>,
+    gridNinePalette: List<Color>,
+    tonalStops: List<Color>,
+    cloudPalette: List<Color>
+): List<Color> = estimateActiveBackdropColors(
+    backgroundMode = backgroundMode,
+    backgroundStyle = backgroundStyle,
+    hasMedia = hasMedia,
+    prefersDarkText = prefersDarkText,
+    dot1 = dot1,
+    dot2 = dot2,
+    dot3 = dot3,
+    backdropMeanLuminance = backdropMeanLuminance,
+    backdropPeakLuminance = backdropPeakLuminance,
+    paletteHexes = paletteHexes,
+    appleLiquidPalette = appleLiquidPalette,
+    meshSilkPalette = meshSilkPalette,
+    gridNinePalette = gridNinePalette,
+    tonalStops = tonalStops,
+    cloudPalette = cloudPalette
+)
 
 @Composable
 internal fun rememberResolvedLyricsPalette(
@@ -609,6 +950,7 @@ internal fun rememberResolvedLyricsPalette(
         styleConfig.lyricsCoverAccentTone,
         styleConfig.lyricsCustomColorsHex,
         styleConfig.lyricsAdaptiveContrastEnabled,
+        styleConfig.lyricsReadabilityGuard,
         styleConfig.lyricsDarkTextThreshold,
         styleConfig.backgroundMode,
         track.hasMedia,
@@ -660,7 +1002,10 @@ internal fun rememberResolvedLyricsPalette(
     val c0 by animateColorAsState(raw.colors.getOrElse(0) { Color.White }, colorAnimSpec, label = "lyrics_c0")
     val c1 by animateColorAsState(raw.colors.getOrElse(1) { raw.colors.first() }, colorAnimSpec, label = "lyrics_c1")
     val c2 by animateColorAsState(raw.colors.getOrElse(2) { raw.colors.last() }, colorAnimSpec, label = "lyrics_c2")
-    val glowC by animateColorAsState(raw.glowColor, colorAnimSpec, label = "lyrics_glow_c")
+    val g0 by animateColorAsState(raw.glowColors.getOrElse(0) { raw.glowColor }, colorAnimSpec, label = "lyrics_g0")
+    val g1 by animateColorAsState(raw.glowColors.getOrElse(1) { raw.glowColors.first() }, colorAnimSpec, label = "lyrics_g1")
+    val g2 by animateColorAsState(raw.glowColors.getOrElse(2) { raw.glowColors.last() }, colorAnimSpec, label = "lyrics_g2")
+    val inactiveC by animateColorAsState(raw.inactiveColor, colorAnimSpec, label = "lyrics_inactive_c")
 
     val smoothedColors = remember(raw.colors.size, c0, c1, c2) {
         when (raw.colors.size) {
@@ -670,10 +1015,20 @@ internal fun rememberResolvedLyricsPalette(
             else -> listOf(c0, c1, c2)
         }
     }
+    val smoothedGlowColors = remember(raw.glowColors.size, g0, g1, g2) {
+        when (raw.glowColors.size) {
+            0 -> listOf(g0)
+            1 -> listOf(g0)
+            2 -> listOf(g0, g1)
+            else -> listOf(g0, g1, g2)
+        }
+    }
     return raw.copy(
         colors = smoothedColors,
         primaryColor = c0,
-        glowColor = glowC
+        glowColor = g0,
+        glowColors = smoothedGlowColors,
+        inactiveColor = inactiveC
     )
 }
 
@@ -976,7 +1331,9 @@ internal fun LyricsColorSettingsSection(
                     style = MaterialTheme.typography.bodyMedium.copy(
                         fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold,
-                        color = resolvedPalette.primaryColor.copy(alpha = 0.50f)
+                        color = resolvedPalette.inactiveColor.copy(
+                            alpha = maxOf(0.50f, resolvedPalette.inactiveMinAlpha)
+                        )
                     )
                 )
             }
@@ -1144,26 +1501,56 @@ internal fun LyricsColorSettingsSection(
             }
         }
 
-        // Adaptive Contrast Toggle
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                Text(
-                    text = "Динамически подстраиваться под фон",
-                    style = MaterialTheme.typography.bodyMedium.copy(color = TextPrimary, fontWeight = FontWeight.Medium)
-                )
-                Text(
-                    text = "Следит за читаемостью при смене палитры и оттенков фона",
-                    style = MaterialTheme.typography.bodySmall.copy(color = TextMuted)
-                )
+        // 3-Way Readability Guard Selector
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+                text = "Защита читаемости (контраст к фону)",
+                style = MaterialTheme.typography.labelMedium.copy(color = TextMuted)
+            )
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                LyricsReadabilityGuard.entries.forEachIndexed { idx, guard ->
+                    val isSelected = styleConfig.lyricsReadabilityGuard == guard
+                    FilterChip(
+                        selected = isSelected,
+                        onClick = {
+                            onUpdateStyle {
+                                it.copy(
+                                    lyricsReadabilityGuard = guard,
+                                    lyricsAdaptiveContrastEnabled = guard != LyricsReadabilityGuard.OFF
+                                )
+                            }
+                        },
+                        label = { Text(text = guard.label, style = MaterialTheme.typography.labelMedium) },
+                        shape = RoundedCornerShape(999.dp),
+                        colors = FilterChipDefaults.filterChipColors(
+                            containerColor = NestedSurface,
+                            labelColor = TextSecondary,
+                            selectedContainerColor = accentColor.copy(alpha = 0.20f),
+                            selectedLabelColor = accentColor
+                        ),
+                        border = FilterChipDefaults.filterChipBorder(
+                            enabled = true,
+                            selected = isSelected,
+                            borderColor = SpecularStroke,
+                            selectedBorderColor = accentColor.copy(alpha = 0.45f)
+                        ),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("lyrics_readability_guard_chip_$idx")
+                    )
+                }
             }
-            ExpressiveGlassSwitch(
-                checked = styleConfig.lyricsAdaptiveContrastEnabled,
-                onCheckedChange = { v -> onUpdateStyle { it.copy(lyricsAdaptiveContrastEnabled = v) } },
-                modifier = Modifier.testTag("lyrics_adaptive_contrast_switch")
+            Text(
+                text = when (styleConfig.lyricsReadabilityGuard) {
+                    LyricsReadabilityGuard.AUTO -> "Усиливает контраст активных и дальних строк, чтобы текст не сливался с фоном"
+                    LyricsReadabilityGuard.SOFT -> "Бережно сохраняет исходные оттенки, защищая от полного слияния"
+                    LyricsReadabilityGuard.OFF -> "Показывает точные исходные цвета без автоматической коррекции"
+                },
+                style = MaterialTheme.typography.bodySmall.copy(color = TextMuted)
             )
         }
 

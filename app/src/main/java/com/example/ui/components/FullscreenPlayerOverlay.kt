@@ -123,14 +123,18 @@ import androidx.compose.ui.MotionDurationScale
 import androidx.compose.ui.draw.BlurredEdgeTreatment
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Canvas as ComposeCanvas
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.ShaderBrush
 import androidx.compose.ui.graphics.Shadow
@@ -140,7 +144,10 @@ import androidx.compose.ui.graphics.TileMode
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.ContentDrawScope
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.toArgb
@@ -157,6 +164,8 @@ import androidx.compose.ui.text.style.ResolvedTextDirection
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -217,7 +226,10 @@ import kotlinx.coroutines.launch
 import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.floor
+import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
@@ -2152,10 +2164,7 @@ private fun PlayerLyricsStage(
                             verticalArrangement = Arrangement.spacedBy(2.dp),
                             modifier = Modifier
                                 .fillMaxSize()
-                                .lyricsVerticalEdgeFade(
-                                    fadeTopDp = 24.dp,
-                                    fadeBottomDp = if (canScrollForward) 24.dp else 0.dp
-                                )
+                                .clipToBounds()
                                 .testTag("synced_lyrics_list")
                         ) {
                             itemsIndexed(
@@ -2293,16 +2302,10 @@ private fun PlayerLyricsStage(
                 } else {
                     // Honest Unsynced Lyrics UI (top frosted banner + crisp >=0.85 alpha + provider footer)
                     val unsyncedScrollState = rememberScrollState()
-                    val canScrollForward by remember {
-                        derivedStateOf { unsyncedScrollState.canScrollForward }
-                    }
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
-                            .lyricsVerticalEdgeFade(
-                                fadeTopDp = 24.dp,
-                                fadeBottomDp = if (canScrollForward) 24.dp else 0.dp
-                            )
+                            .clipToBounds()
                             .verticalScroll(unsyncedScrollState)
                             .padding(start = 6.dp, end = 6.dp, top = 48.dp, bottom = 140.dp),
                         verticalArrangement = Arrangement.spacedBy(16.dp)
@@ -2538,35 +2541,6 @@ private fun InterludeDotsIndicator(
 
 private val FixedMotionScale = object : MotionDurationScale {
     override val scaleFactor: Float = 1f
-}
-
-private data class BounceWordChunk(
-    val displayText: String,
-    val wordOrdinal: Int
-)
-
-private fun buildBounceChunks(text: String): List<BounceWordChunk> {
-    val tokens = tokenizeLyricWords(text)
-    if (tokens.isEmpty()) return emptyList()
-    val chunks = ArrayList<BounceWordChunk>(tokens.size)
-    var i = 0
-    while (i < tokens.size) {
-        val tok = tokens[i]
-        if (tok.isWord) {
-            val sb = StringBuilder(tok.text)
-            var j = i + 1
-            while (j < tokens.size && !tokens[j].isWord) {
-                sb.append(tokens[j].text)
-                j++
-            }
-            chunks += BounceWordChunk(displayText = sb.toString(), wordOrdinal = tok.wordOrdinal)
-            i = j
-        } else {
-            chunks += BounceWordChunk(displayText = tok.text, wordOrdinal = -1)
-            i++
-        }
-    }
-    return chunks
 }
 
 internal data class LyricGlowPresetSpec(
@@ -2875,6 +2849,7 @@ private class LetterCascadeVisualLine(
     val bottom: Float,
     val startOffset: Int,
     val endOffset: Int,
+    val isRtl: Boolean,
     val cellLefts: FloatArray,
     val cellRights: FloatArray
 )
@@ -2894,10 +2869,10 @@ private class LetterCascadeGeometry(
                 val startOffset = layout.getLineStart(visLine).coerceIn(0, len)
                 val endOffset = layout.getLineEnd(visLine, visibleEnd = true).coerceIn(startOffset, len)
                 val count = (endOffset - startOffset).coerceAtLeast(0)
+                val isRtl = layout.getParagraphDirection(visLine) == ResolvedTextDirection.Rtl
                 val lefts = FloatArray(count)
                 val rights = FloatArray(count)
                 if (count > 0) {
-                    val isRtl = layout.getParagraphDirection(visLine) == ResolvedTextDirection.Rtl
                     var cursorEdge = if (isRtl) widthPx else 0f
                     for (idx in 0 until count) {
                         val charIdx = startOffset + idx
@@ -2923,6 +2898,7 @@ private class LetterCascadeGeometry(
                     bottom = bottom,
                     startOffset = startOffset,
                     endOffset = endOffset,
+                    isRtl = isRtl,
                     cellLefts = lefts,
                     cellRights = rights
                 )
@@ -2932,18 +2908,354 @@ private class LetterCascadeGeometry(
     }
 }
 
+private class WordSliceRect(
+    val wordOrdinal: Int,
+    val clipLeft: Float,
+    val clipTop: Float,
+    val clipRight: Float,
+    val clipBottom: Float,
+    val pivotX: Float,
+    val pivotY: Float
+)
+
+private class WordCascadeGeometry(
+    val slices: Array<WordSliceRect>
+) {
+    companion object {
+        fun fromLayout(
+            layout: TextLayoutResult,
+            line: LyricsLine,
+            widthPx: Float,
+            heightPx: Float
+        ): WordCascadeGeometry {
+            val text = layout.layoutInput.text.text
+            val textLen = text.length
+            val lineCount = layout.lineCount
+            if (textLen <= 0 || lineCount <= 0) return WordCascadeGeometry(emptyArray())
+
+            data class CharWordSpan(val start: Int, val end: Int, val wordOrdinal: Int)
+            val spans = ArrayList<CharWordSpan>(16)
+
+            if (line.words.isNotEmpty()) {
+                var cursor = 0
+                val words = line.words
+                for (i in words.indices) {
+                    val trimmed = words[i].text.trim()
+                    if (trimmed.isEmpty()) continue
+                    val idx = text.indexOf(trimmed, startIndex = cursor, ignoreCase = true)
+                    val s = if (idx >= 0) idx else cursor.coerceAtMost(textLen)
+                    var e = if (idx >= 0) (idx + trimmed.length).coerceAtMost(textLen) else textLen
+                    while (e < textLen && !text[e].isWhitespace() && (i == words.lastIndex || text.indexOf(words[i + 1].text.trim(), startIndex = e, ignoreCase = true) > e)) {
+                        // Include attached trailing punctuation before next space/word
+                        if (text[e].isLetterOrDigit()) break
+                        e++
+                    }
+                    if (e > s) {
+                        spans += CharWordSpan(s, e, i)
+                    }
+                    cursor = e
+                }
+            } else {
+                val tokens = tokenizeLyricWords(text)
+                var pos = 0
+                for (tok in tokens) {
+                    val tokEnd = (pos + tok.text.length).coerceAtMost(textLen)
+                    if (tok.isWord && tokEnd > pos) {
+                        spans += CharWordSpan(pos, tokEnd, tok.wordOrdinal)
+                    } else if (!tok.isWord && tok.text.any { !it.isWhitespace() } && spans.isNotEmpty()) {
+                        val last = spans.removeAt(spans.lastIndex)
+                        spans += last.copy(end = tokEnd)
+                    }
+                    pos = tokEnd
+                }
+            }
+
+            if (spans.isEmpty()) return WordCascadeGeometry(emptyArray())
+
+            val result = ArrayList<WordSliceRect>(spans.size)
+            for (span in spans) {
+                for (visLine in 0 until lineCount) {
+                    val lineStart = layout.getLineStart(visLine).coerceIn(0, textLen)
+                    val lineEnd = layout.getLineEnd(visLine, visibleEnd = true).coerceIn(lineStart, textLen)
+                    val s = max(span.start, lineStart)
+                    val e = min(span.end, lineEnd)
+                    if (e <= s) continue
+
+                    var minL = Float.POSITIVE_INFINITY
+                    var maxR = Float.NEGATIVE_INFINITY
+                    for (c in s until e) {
+                        val box = layout.getBoundingBox(c)
+                        if (box.right > box.left) {
+                            if (box.left < minL) minL = box.left
+                            if (box.right > maxR) maxR = box.right
+                        }
+                    }
+                    if (!minL.isFinite() || !maxR.isFinite()) continue
+                    val lineTop = if (visLine == 0) 0f else layout.getLineTop(visLine)
+                    val lineBottom = if (visLine == lineCount - 1) heightPx else layout.getLineBottom(visLine)
+                    val clipL = (minL - 1.5f).coerceAtLeast(0f)
+                    val clipR = (maxR + 1.5f).coerceAtMost(widthPx.coerceAtLeast(1f))
+                    result += WordSliceRect(
+                        wordOrdinal = span.wordOrdinal,
+                        clipLeft = clipL,
+                        clipTop = lineTop,
+                        clipRight = clipR,
+                        clipBottom = lineBottom,
+                        pivotX = (minL + maxR) * 0.5f,
+                        pivotY = (lineTop + lineBottom) * 0.5f
+                    )
+                }
+            }
+            return WordCascadeGeometry(result.toTypedArray())
+        }
+    }
+}
+
+private class PreBlurredGlowBitmap(
+    val image: ImageBitmap,
+    val unscaledPadPx: Float,
+    val scale: Float,
+    val textWidthPx: Float,
+    val textHeightPx: Float
+)
+
+/**
+ * Fast O(1)-per-pixel 3-pass separable premultiplied box blur on a 0.5x bitmap with generous padding,
+ * replacing expensive per-frame RenderEffect blurs with a single cached texture blit.
+ */
+private fun boxBlurPassPremultiplied(
+    srcA: IntArray, srcR: IntArray, srcG: IntArray, srcB: IntArray,
+    dstA: IntArray, dstR: IntArray, dstG: IntArray, dstB: IntArray,
+    w: Int,
+    h: Int,
+    radius: Int
+) {
+    val window = radius * 2 + 1
+    // Horizontal pass (src -> dst)
+    for (y in 0 until h) {
+        val row = y * w
+        var sumA = 0
+        var sumR = 0
+        var sumG = 0
+        var sumB = 0
+        for (kx in -radius..radius) {
+            val idx = row + kx.coerceIn(0, w - 1)
+            sumA += srcA[idx]
+            sumR += srcR[idx]
+            sumG += srcG[idx]
+            sumB += srcB[idx]
+        }
+        for (x in 0 until w) {
+            val outIdx = row + x
+            dstA[outIdx] = sumA / window
+            dstR[outIdx] = sumR / window
+            dstG[outIdx] = sumG / window
+            dstB[outIdx] = sumB / window
+
+            val removeIdx = row + (x - radius).coerceIn(0, w - 1)
+            val addIdx = row + (x + radius + 1).coerceIn(0, w - 1)
+            sumA += srcA[addIdx] - srcA[removeIdx]
+            sumR += srcR[addIdx] - srcR[removeIdx]
+            sumG += srcG[addIdx] - srcG[removeIdx]
+            sumB += srcB[addIdx] - srcB[removeIdx]
+        }
+    }
+    // Vertical pass (dst -> src)
+    for (x in 0 until w) {
+        var sumA = 0
+        var sumR = 0
+        var sumG = 0
+        var sumB = 0
+        for (ky in -radius..radius) {
+            val idx = ky.coerceIn(0, h - 1) * w + x
+            sumA += dstA[idx]
+            sumR += dstR[idx]
+            sumG += dstG[idx]
+            sumB += dstB[idx]
+        }
+        for (y in 0 until h) {
+            val outIdx = y * w + x
+            srcA[outIdx] = sumA / window
+            srcR[outIdx] = sumR / window
+            srcG[outIdx] = sumG / window
+            srcB[outIdx] = sumB / window
+
+            val removeIdx = (y - radius).coerceIn(0, h - 1) * w + x
+            val addIdx = (y + radius + 1).coerceIn(0, h - 1) * w + x
+            sumA += dstA[addIdx] - dstA[removeIdx]
+            sumR += dstR[addIdx] - dstR[removeIdx]
+            sumG += dstG[addIdx] - dstG[removeIdx]
+            sumB += dstB[addIdx] - dstB[removeIdx]
+        }
+    }
+}
+
+private fun buildPreBlurredWhiteGlowBitmap(
+    layout: TextLayoutResult,
+    blurPx: Float
+): PreBlurredGlowBitmap? {
+    val textW = layout.size.width.toFloat()
+    val textH = layout.size.height.toFloat()
+    if (textW < 2f || textH < 2f) return null
+
+    val scale = 0.5f
+    val unscaledPad = ceil(blurPx * 1.45f + 6f).coerceIn(8f, 48f)
+    val bmpW = ceil((textW + unscaledPad * 2f) * scale).toInt().coerceIn(8, 1400)
+    val bmpH = ceil((textH + unscaledPad * 2f) * scale).toInt().coerceIn(8, 900)
+    val radius = (blurPx * scale * 0.46f).roundToInt().coerceIn(1, 16)
+
+    val bitmap = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
+    val androidCanvas = android.graphics.Canvas(bitmap)
+    val composeCanvas = ComposeCanvas(androidCanvas)
+    composeCanvas.save()
+    composeCanvas.scale(scale, scale)
+    composeCanvas.translate(unscaledPad, unscaledPad)
+    layout.multiParagraph.paint(canvas = composeCanvas, color = Color.White)
+    composeCanvas.restore()
+
+    val count = bmpW * bmpH
+    val pixels = IntArray(count)
+    bitmap.getPixels(pixels, 0, bmpW, 0, 0, bmpW, bmpH)
+
+    // White mask: only alpha channel matters; blur alpha in 3 fast O(1) sliding-window passes
+    val aArr = IntArray(count) { (pixels[it] ushr 24) and 0xFF }
+    val tmpA = IntArray(count)
+    val window = radius * 2 + 1
+    repeat(3) {
+        for (y in 0 until bmpH) {
+            val row = y * bmpW
+            var sum = 0
+            for (kx in -radius..radius) {
+                sum += aArr[row + kx.coerceIn(0, bmpW - 1)]
+            }
+            for (x in 0 until bmpW) {
+                tmpA[row + x] = sum / window
+                val rIdx = row + (x - radius).coerceIn(0, bmpW - 1)
+                val aIdx = row + (x + radius + 1).coerceIn(0, bmpW - 1)
+                sum += aArr[aIdx] - aArr[rIdx]
+            }
+        }
+        for (x in 0 until bmpW) {
+            var sum = 0
+            for (ky in -radius..radius) {
+                sum += tmpA[ky.coerceIn(0, bmpH - 1) * bmpW + x]
+            }
+            for (y in 0 until bmpH) {
+                aArr[y * bmpW + x] = sum / window
+                val rIdx = (y - radius).coerceIn(0, bmpH - 1) * bmpW + x
+                val aIdx = (y + radius + 1).coerceIn(0, bmpH - 1) * bmpW + x
+                sum += tmpA[aIdx] - tmpA[rIdx]
+            }
+        }
+    }
+    for (i in 0 until count) {
+        val a = aArr[i].coerceIn(0, 255)
+        pixels[i] = (a shl 24) or 0x00FFFFFF
+    }
+    bitmap.setPixels(pixels, 0, bmpW, 0, 0, bmpW, bmpH)
+
+    return PreBlurredGlowBitmap(
+        image = bitmap.asImageBitmap(),
+        unscaledPadPx = unscaledPad,
+        scale = scale,
+        textWidthPx = textW,
+        textHeightPx = textH
+    )
+}
+
+private fun buildPreBlurredColoredGlowBitmap(
+    layout: TextLayoutResult,
+    blurPx: Float,
+    glowColors: List<Color>
+): PreBlurredGlowBitmap? {
+    val textW = layout.size.width.toFloat()
+    val textH = layout.size.height.toFloat()
+    if (textW < 2f || textH < 2f) return null
+
+    val scale = 0.5f
+    val unscaledPad = ceil(blurPx * 1.45f + 6f).coerceIn(8f, 48f)
+    val bmpW = ceil((textW + unscaledPad * 2f) * scale).toInt().coerceIn(8, 1400)
+    val bmpH = ceil((textH + unscaledPad * 2f) * scale).toInt().coerceIn(8, 900)
+    val radius = (blurPx * scale * 0.46f).roundToInt().coerceIn(1, 16)
+
+    val bitmap = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
+    val androidCanvas = android.graphics.Canvas(bitmap)
+    val composeCanvas = ComposeCanvas(androidCanvas)
+    composeCanvas.save()
+    composeCanvas.scale(scale, scale)
+    composeCanvas.translate(unscaledPad, unscaledPad)
+    if (glowColors.size >= 2) {
+        val brush = Brush.horizontalGradient(
+            colors = glowColors,
+            startX = 0f,
+            endX = textW.coerceAtLeast(1f)
+        )
+        layout.multiParagraph.paint(canvas = composeCanvas, brush = brush)
+    } else {
+        layout.multiParagraph.paint(canvas = composeCanvas, color = glowColors.firstOrNull() ?: Color.White)
+    }
+    composeCanvas.restore()
+
+    val count = bmpW * bmpH
+    val pixels = IntArray(count)
+    bitmap.getPixels(pixels, 0, bmpW, 0, 0, bmpW, bmpH)
+    val srcA = IntArray(count)
+    val srcR = IntArray(count)
+    val srcG = IntArray(count)
+    val srcB = IntArray(count)
+    for (i in 0 until count) {
+        val px = pixels[i]
+        val a = (px ushr 24) and 0xFF
+        srcA[i] = a
+        if (a > 0) {
+            srcR[i] = (((px ushr 16) and 0xFF) * a + 127) / 255
+            srcG[i] = (((px ushr 8) and 0xFF) * a + 127) / 255
+            srcB[i] = ((px and 0xFF) * a + 127) / 255
+        }
+    }
+    val dstA = IntArray(count)
+    val dstR = IntArray(count)
+    val dstG = IntArray(count)
+    val dstB = IntArray(count)
+    repeat(3) {
+        boxBlurPassPremultiplied(srcA, srcR, srcG, srcB, dstA, dstR, dstG, dstB, bmpW, bmpH, radius)
+    }
+    for (i in 0 until count) {
+        val a = srcA[i].coerceIn(0, 255)
+        if (a == 0) {
+            pixels[i] = 0
+        } else {
+            val r = (srcR[i] * 255 / a).coerceIn(0, 255)
+            val g = (srcG[i] * 255 / a).coerceIn(0, 255)
+            val b = (srcB[i] * 255 / a).coerceIn(0, 255)
+            pixels[i] = (a shl 24) or (r shl 16) or (g shl 8) or b
+        }
+    }
+    bitmap.setPixels(pixels, 0, bmpW, 0, 0, bmpW, bmpH)
+
+    return PreBlurredGlowBitmap(
+        image = bitmap.asImageBitmap(),
+        unscaledPadPx = unscaledPad,
+        scale = scale,
+        textWidthPx = textW,
+        textHeightPx = textH
+    )
+}
+
 /**
  * True continuous horizontal light sweep across visual lines (pixel-proportional, zero glyph jumps,
  * zero per-frame Shader/Brush allocations).
  */
-private fun ContentDrawScope.drawKaraokeBeamSweepMask(
+private fun DrawScope.drawKaraokeBeamSweepMask(
     textLayout: TextLayoutResult,
     continuousProgress: Float,
     sungAlpha: Float,
     unsungAlpha: Float,
     featherPx: Float,
     glintColor: Color,
-    shaderCache: SweepMaskShaderCache
+    shaderCache: SweepMaskShaderCache,
+    padLeftPx: Float = 0f,
+    padTopPx: Float = 0f
 ) {
     val len = textLayout.layoutInput.text.length
     val lineCount = textLayout.lineCount
@@ -2973,13 +3285,13 @@ private fun ContentDrawScope.drawKaraokeBeamSweepMask(
 
     var accWidth = 0f
     for (visLine in 0 until lineCount) {
-        val top = if (visLine == 0) 0f else textLayout.getLineTop(visLine)
-        val bottom = if (visLine == lineCount - 1) size.height else textLayout.getLineBottom(visLine)
+        val top = if (visLine == 0) 0f else padTopPx + textLayout.getLineTop(visLine)
+        val bottom = if (visLine == lineCount - 1) size.height else padTopPx + textLayout.getLineBottom(visLine)
         val bandHeight = (bottom - top).coerceAtLeast(0f)
         if (bandHeight <= 0f) continue
 
-        val lineLeft = textLayout.getLineLeft(visLine)
-        val lineRight = textLayout.getLineRight(visLine)
+        val lineLeft = padLeftPx + textLayout.getLineLeft(visLine)
+        val lineRight = padLeftPx + textLayout.getLineRight(visLine)
         val lineW = (lineRight - lineLeft).coerceAtLeast(1f)
         val lineStartPx = accWidth
         val lineEndPx = accWidth + lineW
@@ -3044,8 +3356,8 @@ private fun ContentDrawScope.drawKaraokeBeamSweepMask(
 }
 
 /**
- * Sequential letter-by-letter cascade reveal using precomputed glyph cell intervals
- * (zero per-frame TextLayoutResult.getBoundingBox Rect allocations).
+ * Optimized sequential letter-by-letter cascade reveal using precomputed glyph cell intervals
+ * with O(1) prefix & suffix batching (issues only ~4-6 draw calls instead of 60+ per frame).
  */
 private fun ContentDrawScope.drawLetterCascadeMask(
     geometry: LetterCascadeGeometry,
@@ -3079,7 +3391,10 @@ private fun ContentDrawScope.drawLetterCascadeMask(
 
         val startOffset = lineGeom.startOffset
         val endOffset = lineGeom.endOffset
-        if (endOffset <= startOffset) {
+        val lefts = lineGeom.cellLefts
+        val rights = lineGeom.cellRights
+        val count = lefts.size
+        if (endOffset <= startOffset || count == 0) {
             drawRect(
                 color = unsungMask,
                 topLeft = Offset(0f, top),
@@ -3111,9 +3426,64 @@ private fun ContentDrawScope.drawLetterCascadeMask(
             continue
         }
 
-        val lefts = lineGeom.cellLefts
-        val rights = lineGeom.cellRights
-        for (idx in lefts.indices) {
+        // Batch fully completed prefix & fully unreached suffix into 2 single drawRect calls
+        val firstTransIdx = (((charCursor - 0.499f * cascadeWidth) - startOffset).toInt() + 1).coerceIn(0, count)
+        val lastTransIdx = (((charCursor + 0.499f * cascadeWidth) - startOffset).toInt()).coerceIn(-1, count - 1)
+
+        if (firstTransIdx > 0) {
+            if (lineGeom.isRtl) {
+                val pLeft = rights[firstTransIdx - 1]
+                val pWidth = (size.width - pLeft).coerceAtLeast(0f)
+                if (pWidth > 0.1f) {
+                    drawRect(
+                        color = sungMask,
+                        topLeft = Offset(pLeft, top),
+                        size = Size(pWidth, bandHeight),
+                        blendMode = BlendMode.DstIn
+                    )
+                }
+            } else {
+                val pRight = rights[firstTransIdx - 1]
+                if (pRight > 0.1f) {
+                    drawRect(
+                        color = sungMask,
+                        topLeft = Offset(0f, top),
+                        size = Size(pRight, bandHeight),
+                        blendMode = BlendMode.DstIn
+                    )
+                }
+            }
+        }
+
+        val suffixStart = max(lastTransIdx + 1, firstTransIdx)
+        if (suffixStart < count) {
+            if (lineGeom.isRtl) {
+                val sRight = rights[suffixStart]
+                if (sRight > 0.1f) {
+                    drawRect(
+                        color = unsungMask,
+                        topLeft = Offset(0f, top),
+                        size = Size(sRight, bandHeight),
+                        blendMode = BlendMode.DstIn
+                    )
+                }
+            } else {
+                val sLeft = lefts[suffixStart]
+                val sWidth = (size.width - sLeft).coerceAtLeast(0f)
+                if (sWidth > 0.1f) {
+                    drawRect(
+                        color = unsungMask,
+                        topLeft = Offset(sLeft, top),
+                        size = Size(sWidth, bandHeight),
+                        blendMode = BlendMode.DstIn
+                    )
+                }
+            }
+        }
+
+        val transStart = firstTransIdx
+        val transEnd = min(lastTransIdx, count - 1)
+        for (idx in transStart..transEnd) {
             val cellLeft = lefts[idx]
             val cellWidth = rights[idx] - cellLeft
             if (cellWidth <= 0.1f) continue
@@ -3143,102 +3513,7 @@ private fun ContentDrawScope.drawLetterCascadeMask(
     }
 }
 
-@Composable
-private fun LyricGlowTextLayer(
-    text: String,
-    textAlign: TextAlign,
-    fontSp: androidx.compose.ui.unit.TextUnit,
-    lineHeightSp: androidx.compose.ui.unit.TextUnit,
-    fontWeight: FontWeight,
-    blurDp: Float,
-    layerAlpha: Float,
-    glowColor: Color,
-    glowAlphaMultiplier: Float,
-    fallbackBlurPx: Float,
-    glowFactorAnim: Animatable<Float, *>,
-    useKaraokeMask: Boolean,
-    schedule: LyricSweepSchedule,
-    effectivePosMsState: State<Long>,
-    featherPx: Float
-) {
-    val isApi31Plus = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
-    var glowTextLayout by remember(text, fontSp, lineHeightSp, textAlign, fontWeight) {
-        mutableStateOf<TextLayoutResult?>(null)
-    }
-    val glowShaderCache = remember { SweepMaskShaderCache() }
-
-    // IMPORTANT: Keep NO graphicsLayer { alpha } OUTSIDE Modifier.blur(...)!
-    // Applying alpha INSIDE the blur layer lets BlurredEdgeTreatment.Unbounded decay naturally into row padding.
-    val outerBlurModifier = if (isApi31Plus && blurDp > 0.05f) {
-        Modifier
-            .fillMaxWidth()
-            .blur(blurDp.dp, BlurredEdgeTreatment.Unbounded)
-    } else {
-        Modifier.fillMaxWidth()
-    }
-
-    val innerTextModifier = if (useKaraokeMask) {
-        Modifier
-            .fillMaxWidth()
-            .graphicsLayer {
-                compositingStrategy = CompositingStrategy.Offscreen
-                if (!isApi31Plus) {
-                    scaleX = 1.014f
-                    scaleY = 1.026f
-                }
-            }
-            .drawWithContent {
-                drawContent()
-                val layout = glowTextLayout
-                if (layout != null) {
-                    val glowAlpha = (layerAlpha * glowAlphaMultiplier * glowFactorAnim.value).coerceIn(0f, 1f)
-                    val pos = effectivePosMsState.value
-                    // Always use fast continuous beam mask on blurred glow (visually identical under 6-8dp blur, avoids extra glyph loop)
-                    drawKaraokeBeamSweepMask(
-                        textLayout = layout,
-                        continuousProgress = schedule.evalContinuousProgress(pos),
-                        sungAlpha = glowAlpha,
-                        unsungAlpha = 0f,
-                        featherPx = featherPx,
-                        glintColor = Color.Transparent,
-                        shaderCache = glowShaderCache
-                    )
-                }
-            }
-    } else {
-        Modifier
-            .fillMaxWidth()
-            .graphicsLayer {
-                alpha = (layerAlpha * glowAlphaMultiplier * glowFactorAnim.value).coerceIn(0f, 1f)
-                if (!isApi31Plus) {
-                    scaleX = 1.014f
-                    scaleY = 1.026f
-                }
-            }
-    }
-
-    Box(modifier = outerBlurModifier) {
-        Text(
-            text = text,
-            textAlign = textAlign,
-            onTextLayout = { glowTextLayout = it },
-            style = MaterialTheme.typography.titleLarge.copy(
-                fontSize = fontSp,
-                lineHeight = lineHeightSp,
-                fontWeight = fontWeight,
-                color = glowColor,
-                shadow = if (isApi31Plus || fallbackBlurPx <= 0.5f) {
-                    null
-                } else {
-                    Shadow(color = glowColor.copy(alpha = 0.22f * glowAlphaMultiplier), blurRadius = fallbackBlurPx)
-                }
-            ),
-            modifier = innerTextModifier
-        )
-    }
-}
-
-@OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun SyncedLyricLineRow(
     line: LyricsLine,
@@ -3283,19 +3558,6 @@ private fun SyncedLyricLineRow(
         distanceBucket == 2 -> 0.96f
         else -> 0.95f
     }
-    val targetAlpha = when {
-        isUserScrolling -> if (isActive) 1.0f else 0.90f
-        !hasActiveLine -> 0.65f
-        isActive -> 1.0f
-        animStyle == LyricsAnimationStyle.FLUID_WIPE && isBeforeActive -> when (distanceBucket) {
-            1 -> 0.42f
-            2 -> 0.30f
-            else -> 0.22f
-        }
-        distanceBucket == 1 -> 0.58f
-        distanceBucket == 2 -> 0.44f
-        else -> 0.30f
-    }
 
     // 120 FPS Optimization: discrete 2-tier static RenderEffect blur — zero per-frame blurDpAnim recompilation!
     val targetBlurDp = computeLyricLineBlurDp(
@@ -3304,6 +3566,26 @@ private fun SyncedLyricLineRow(
         isManualBrowsing = isUserScrolling,
         isSynced = true
     )
+
+    val rawInactiveAlpha = when {
+        isUserScrolling -> if (isActive) 1.0f else maxOf(0.90f, resolvedPalette.inactiveMinAlpha)
+        !hasActiveLine -> maxOf(0.65f, resolvedPalette.inactiveMinAlpha)
+        isActive -> 1.0f
+        animStyle == LyricsAnimationStyle.FLUID_WIPE && isBeforeActive -> when (distanceBucket) {
+            1 -> 0.44f
+            2 -> 0.34f
+            else -> 0.26f
+        }
+        distanceBucket == 1 -> 0.58f
+        distanceBucket == 2 -> 0.44f
+        else -> 0.30f
+    }
+    val targetAlpha = if (isActive || isUserScrolling) {
+        rawInactiveAlpha
+    } else {
+        val blurCompensation = if (targetBlurDp > 0.5f) 0.08f else 0f
+        maxOf(rawInactiveAlpha, (resolvedPalette.inactiveMinAlpha + blurCompensation).coerceAtMost(0.72f))
+    }
 
     val scaleAnim = remember { Animatable(targetScale) }
     val alphaAnim = remember { Animatable(targetAlpha) }
@@ -3375,9 +3657,8 @@ private fun SyncedLyricLineRow(
         Modifier
     }
 
-    // Generous 16dp x 12dp inner buffer absorbs the 5.5-9.0dp blur halo cleanly before touching row/item bounds.
     val rowInteractionSource = remember { MutableInteractionSource() }
-    val rowModifier = Modifier
+    val rowBaseModifier = Modifier
         .fillMaxWidth()
         .graphicsLayer {
             scaleX = scaleAnim.value
@@ -3391,190 +3672,293 @@ private fun SyncedLyricLineRow(
             onClick = onSeekToLine,
             onLongClick = onCopyQuote
         )
-        .padding(horizontal = 16.dp, vertical = 12.dp)
         .then(blurModifier)
 
     val useKaraokeSweep = isActive &&
         (animStyle == LyricsAnimationStyle.KARAOKE_BEAM || animStyle == LyricsAnimationStyle.FLUID_WIPE)
-    val featherPx = remember(density) {
-        with(density) { 28.dp.toPx() }
-    }
-
     val isWordSegmentedActive = isActive &&
         (animStyle == LyricsAnimationStyle.BOUNCE || animStyle == LyricsAnimationStyle.WORD_BY_WORD)
+    val featherPx = remember(density) { with(density) { 28.dp.toPx() } }
+    val padHorizontalPx = remember(density) { with(density) { 16.dp.toPx() } }
+    val padVerticalPx = remember(density) { with(density) { 12.dp.toPx() } }
 
-    if (isWordSegmentedActive) {
-        val wordChunks = remember(line.text, line.words) {
-            if (line.words.isNotEmpty()) {
-                line.words.mapIndexed { idx, w -> BounceWordChunk(w.text, idx) }
-            } else {
-                buildBounceChunks(line.text)
-            }
-        }
-        val isApi31Plus = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
-        val isKineticBounce = animStyle == LyricsAnimationStyle.BOUNCE
-        val glowMul = resolvedPalette.glowAlphaMultiplier
-        val glowTint = resolvedPalette.glowColor
-        val needsFullLineGradient = gradientPainter.requiresShaderFill
-        val baseInkColor = if (needsFullLineGradient) Color.White else resolvedPalette.primaryColor
-
-        val singleWordBlurDp = maxOf(glowSpec.primaryBlurDp, glowSpec.secondaryBlurDp)
-        val singleWordGlowAlpha = if (glowSpec.secondaryAlpha > 0f) {
-            (glowSpec.primaryAlpha + glowSpec.secondaryAlpha * 0.72f).coerceAtMost(0.36f)
+    val textWeight = if (isActive) FontWeight.Bold else FontWeight.SemiBold
+    val unsungAlpha = when (animStyle) {
+        LyricsAnimationStyle.FLUID_WIPE -> 0.44f
+        LyricsAnimationStyle.KARAOKE_BEAM -> 0.46f
+        else -> 0.50f
+    }
+    var foregroundLayout by remember(line.text, fontSp, lineHeightSp, isCentered, textWeight) {
+        mutableStateOf<TextLayoutResult?>(null)
+    }
+    val sweepShaderCache = remember { SweepMaskShaderCache() }
+    val glowSweepShaderCache = remember { SweepMaskShaderCache() }
+    val cachedLetterGeometry = remember(foregroundLayout, line.text, fontSp, lineHeightSp, isCentered, textWeight) {
+        val layout = foregroundLayout ?: return@remember null
+        if (animStyle == LyricsAnimationStyle.FLUID_WIPE && useKaraokeSweep) {
+            LetterCascadeGeometry.fromLayout(
+                layout = layout,
+                widthPx = layout.size.width.toFloat(),
+                heightPx = layout.size.height.toFloat()
+            )
         } else {
-            glowSpec.primaryAlpha
+            null
         }
+    }
+    val cachedWordGeometry = remember(foregroundLayout, line, animStyle, isActive) {
+        val layout = foregroundLayout ?: return@remember null
+        if (isWordSegmentedActive) {
+            WordCascadeGeometry.fromLayout(
+                layout = layout,
+                line = line,
+                widthPx = layout.size.width.toFloat(),
+                heightPx = layout.size.height.toFloat()
+            )
+        } else {
+            null
+        }
+    }
 
-        @Composable
-        fun WordFlowRow(isGlowPass: Boolean, modifier: Modifier) {
-            FlowRow(
-                modifier = modifier,
-                horizontalArrangement = if (isCentered) Arrangement.Center else Arrangement.Start,
-                verticalArrangement = Arrangement.spacedBy(2.dp)
-            ) {
-                wordChunks.forEach { chunk ->
-                    Text(
-                        text = chunk.displayText,
-                        style = MaterialTheme.typography.titleLarge.copy(
-                            fontSize = fontSp,
-                            lineHeight = lineHeightSp,
-                            fontWeight = FontWeight.Bold,
-                            color = if (isGlowPass) glowTint else baseInkColor,
-                            shadow = if (isGlowPass && !isApi31Plus && glowSpec.fallbackBlurPx > 0.5f) {
-                                Shadow(
-                                    color = glowTint.copy(alpha = 0.22f * glowMul),
-                                    blurRadius = glowSpec.fallbackBlurPx
-                                )
-                            } else {
-                                null
-                            }
-                        ),
-                        modifier = Modifier.graphicsLayer {
-                            val p = schedule.evalWordProgress(chunk.wordOrdinal, effectivePosMsState.value)
-                            if (isKineticBounce) {
-                                val impulse = computeKineticImpulse(p)
-                                translationY = -2.8.dp.toPx() * impulse
-                                val ws = 1f + 0.055f * impulse
-                                scaleX = ws
-                                scaleY = ws
-                            } else {
-                                val pulse = sin(p * PI.toFloat()).coerceIn(0f, 1f)
-                                val ws = 1f + 0.038f * pulse + 0.015f * p
-                                scaleX = ws
-                                scaleY = ws
-                            }
-                            if (isGlowPass) {
-                                val baseA = if (isApi31Plus) singleWordGlowAlpha else glowSpec.fallbackAlpha
-                                alpha = (p * baseA * glowMul * glowFactorAnim.value).coerceIn(0f, 1f)
-                                if (!isApi31Plus) {
-                                    scaleX *= 1.014f
-                                    scaleY *= 1.026f
+    val effectiveBlurDp = maxOf(glowSpec.primaryBlurDp, glowSpec.secondaryBlurDp)
+    val effectiveGlowAlpha = if (glowSpec.secondaryAlpha > 0f) {
+        (glowSpec.primaryAlpha + glowSpec.secondaryAlpha * 0.72f).coerceAtMost(0.38f)
+    } else {
+        glowSpec.primaryAlpha
+    }
+    val effectiveGlowBlurPx = remember(density, effectiveBlurDp) {
+        with(density) { effectiveBlurDp.dp.toPx() }
+    }
+    val glowColors = resolvedPalette.glowColors
+    val isSingleGlowColor = glowColors.size <= 1
+    // Cache pre-blurred glow ImageBitmap once per layout & blur preset (zero RenderEffect blur per frame!).
+    val whiteGlowBitmap = remember(foregroundLayout, effectiveGlowBlurPx, showGlowLayer, isSingleGlowColor, isWordSegmentedActive, useKaraokeSweep, glowLevel) {
+        val layout = foregroundLayout ?: return@remember null
+        if (!showGlowLayer || effectiveGlowBlurPx <= 0.5f) return@remember null
+        if (isSingleGlowColor || useKaraokeSweep || isWordSegmentedActive) {
+            buildPreBlurredWhiteGlowBitmap(layout = layout, blurPx = effectiveGlowBlurPx)
+        } else {
+            null
+        }
+    }
+    val coloredGradientGlowBitmap = remember(foregroundLayout, effectiveGlowBlurPx, glowColors, showGlowLayer, isSingleGlowColor, isWordSegmentedActive, useKaraokeSweep, glowLevel) {
+        val layout = foregroundLayout ?: return@remember null
+        if (!showGlowLayer || effectiveGlowBlurPx <= 0.5f) return@remember null
+        if (!isSingleGlowColor && !useKaraokeSweep && !isWordSegmentedActive) {
+            buildPreBlurredColoredGlowBitmap(layout = layout, blurPx = effectiveGlowBlurPx, glowColors = glowColors)
+        } else {
+            null
+        }
+    }
+    val glowGradientPainter = rememberLyricsGradientPainter(
+        palette = remember(glowColors, resolvedPalette) {
+            resolvedPalette.copy(colors = glowColors, primaryColor = glowColors.firstOrNull() ?: resolvedPalette.glowColor)
+        },
+        shimmerEnabled = isActive && styleConfig.lyricsGradientShimmerEnabled && glowColors.size >= 2,
+        shimmerSpeed = styleConfig.lyricsGradientSpeed,
+        timeSecondsState = timeSecondsState,
+        isActive = isActive
+    )
+
+    // Offscreen FBO ONLY when line needs animated sweep OR animated shimmer OR multi-stop gradient inside word-segmented pass!
+    val needsOffscreenForeground = useKaraokeSweep ||
+        gradientPainter.shimmerEnabled ||
+        (isWordSegmentedActive && gradientPainter.requiresShaderFill)
+    val staticTextBrush = if (!needsOffscreenForeground && isActive) gradientPainter.staticTextBrush else null
+    val beamGlintColor = remember(resolvedPalette.isDarkText, resolvedPalette.glowColor) {
+        if (resolvedPalette.isDarkText) {
+            resolvedPalette.glowColor.copy(alpha = 0.22f)
+        } else {
+            Color.White.copy(alpha = 0.24f)
+        }
+    }
+    val isKineticBounce = animStyle == LyricsAnimationStyle.BOUNCE
+
+    // Outer Box holds generous 16dp x 12dp margins so pre-blurred glow never clips to a rectangular box
+    Box(modifier = rowBaseModifier) {
+        if (showGlowLayer && (whiteGlowBitmap != null || coloredGradientGlowBitmap != null)) {
+            val glowNeedsOffscreen = useKaraokeSweep ||
+                (!isSingleGlowColor && (isWordSegmentedActive || glowGradientPainter.shimmerEnabled))
+            val glowCanvasModifier = if (glowNeedsOffscreen) {
+                Modifier
+                    .matchParentSize()
+                    .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+            } else {
+                Modifier.matchParentSize()
+            }
+            androidx.compose.foundation.Canvas(modifier = glowCanvasModifier) {
+                val glowAlpha = (effectiveGlowAlpha * resolvedPalette.glowAlphaMultiplier * glowFactorAnim.value).coerceIn(0f, 1f)
+                if (glowAlpha <= 0.004f) return@Canvas
+                val layout = foregroundLayout ?: return@Canvas
+
+                if (isWordSegmentedActive && cachedWordGeometry != null && whiteGlowBitmap != null) {
+                    val bmp = whiteGlowBitmap
+                    val pad = bmp.unscaledPadPx
+                    val sc = bmp.scale
+                    val imgW = bmp.image.width
+                    val imgH = bmp.image.height
+                    val pos = effectivePosMsState.value
+                    for (slice in cachedWordGeometry.slices) {
+                        val p = schedule.evalWordProgress(slice.wordOrdinal, pos)
+                        val wAlpha = (p * glowAlpha).coerceIn(0f, 1f)
+                        if (wAlpha <= 0.004f) continue
+                        val ty: Float
+                        val ws: Float
+                        if (isKineticBounce) {
+                            val impulse = computeKineticImpulse(p)
+                            ty = -2.8.dp.toPx() * impulse
+                            ws = 1f + 0.055f * impulse
+                        } else {
+                            val pulse = sin(p * PI.toFloat()).coerceIn(0f, 1f)
+                            ty = 0f
+                            ws = 1f + 0.038f * pulse + 0.015f * p
+                        }
+                        val bleedX = 8f
+                        val srcL = (((slice.clipLeft - bleedX + pad) * sc).toInt()).coerceIn(0, imgW - 1)
+                        val srcT = (((slice.clipTop + pad * 0.35f) * sc).toInt()).coerceIn(0, imgH - 1)
+                        val srcR = (ceil((slice.clipRight + bleedX + pad) * sc).toInt()).coerceIn(srcL + 1, imgW)
+                        val srcB = (ceil((slice.clipBottom + pad * 1.65f) * sc).toInt()).coerceIn(srcT + 1, imgH)
+
+                        val dstL = padHorizontalPx + (srcL / sc - pad)
+                        val dstT = padVerticalPx + (srcT / sc - pad)
+                        val dstW = (srcR - srcL) / sc
+                        val dstH = (srcB - srcT) / sc
+
+                        withTransform({
+                            translate(0f, ty)
+                            scale(
+                                ws,
+                                ws,
+                                Offset(padHorizontalPx + slice.pivotX, padVerticalPx + slice.pivotY)
+                            )
+                        }) {
+                            drawImage(
+                                image = bmp.image,
+                                srcOffset = IntOffset(srcL, srcT),
+                                srcSize = IntSize(srcR - srcL, srcB - srcT),
+                                dstOffset = IntOffset(dstL.roundToInt(), dstT.roundToInt()),
+                                dstSize = IntSize(ceil(dstW).toInt().coerceAtLeast(1), ceil(dstH).toInt().coerceAtLeast(1)),
+                                alpha = if (isSingleGlowColor) wAlpha else p.coerceIn(0f, 1f),
+                                colorFilter = if (isSingleGlowColor) {
+                                    ColorFilter.tint(glowColors.first(), BlendMode.Modulate)
+                                } else {
+                                    null
                                 }
-                            } else {
-                                alpha = if (isKineticBounce) 0.42f + 0.58f * p else 0.40f + 0.60f * p
-                            }
+                            )
+                        }
+                    }
+                    if (!isSingleGlowColor) {
+                        with(glowGradientPainter) {
+                            drawTextGradientFill(BlendMode.SrcIn)
+                        }
+                        drawRect(color = Color.Black.copy(alpha = glowAlpha), blendMode = BlendMode.DstIn)
+                    }
+                } else {
+                    val bmp = coloredGradientGlowBitmap ?: whiteGlowBitmap ?: return@Canvas
+                    val pad = bmp.unscaledPadPx
+                    val dstX = (padHorizontalPx - pad).roundToInt()
+                    val dstY = (padVerticalPx - pad).roundToInt()
+                    val dstW = ceil(bmp.image.width / bmp.scale).toInt().coerceAtLeast(1)
+                    val dstH = ceil(bmp.image.height / bmp.scale).toInt().coerceAtLeast(1)
+                    val useTint = (bmp === whiteGlowBitmap) && isSingleGlowColor
+                    val useSrcInGradient = (bmp === whiteGlowBitmap) && !isSingleGlowColor
+
+                    drawImage(
+                        image = bmp.image,
+                        dstOffset = IntOffset(dstX, dstY),
+                        dstSize = IntSize(dstW, dstH),
+                        alpha = if (useKaraokeSweep || useSrcInGradient) 1f else glowAlpha,
+                        colorFilter = if (useTint) {
+                            ColorFilter.tint(glowColors.first(), BlendMode.Modulate)
+                        } else {
+                            null
                         }
                     )
-                }
-            }
-        }
-
-        Box(modifier = rowModifier) {
-            // Single unified RenderEffect blur over the whole FlowRow (1 blur pass vs 20+ per-word blur passes)
-            if (showGlowLayer) {
-                val glowRowModifier = if (isApi31Plus && singleWordBlurDp > 0.05f) {
-                    Modifier
-                        .fillMaxWidth()
-                        .blur(singleWordBlurDp.dp, BlurredEdgeTreatment.Unbounded)
-                } else {
-                    Modifier.fillMaxWidth()
-                }
-                WordFlowRow(
-                    isGlowPass = true,
-                    modifier = glowRowModifier
-                )
-            }
-
-            val fgModifier = if (needsFullLineGradient) {
-                Modifier
-                    .fillMaxWidth()
-                    .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
-                    .drawWithContent {
-                        drawContent()
-                        with(gradientPainter) {
+                    if (useSrcInGradient) {
+                        with(glowGradientPainter) {
                             drawTextGradientFill(BlendMode.SrcIn)
                         }
                     }
-            } else {
-                Modifier.fillMaxWidth()
-            }
-            WordFlowRow(
-                isGlowPass = false,
-                modifier = fgModifier
-            )
-        }
-    } else {
-        val textWeight = if (isActive) FontWeight.Bold else FontWeight.SemiBold
-        val unsungAlpha = when (animStyle) {
-            LyricsAnimationStyle.FLUID_WIPE -> 0.42f
-            LyricsAnimationStyle.KARAOKE_BEAM -> 0.44f
-            else -> 0.48f
-        }
-        var foregroundLayout by remember(line.text, fontSp, lineHeightSp, isCentered, textWeight) {
-            mutableStateOf<TextLayoutResult?>(null)
-        }
-        val sweepShaderCache = remember { SweepMaskShaderCache() }
-        var cachedLetterGeometry by remember(line.text, fontSp, lineHeightSp, isCentered, textWeight) {
-            mutableStateOf<LetterCascadeGeometry?>(null)
-        }
-        val isApi31Plus = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
-        // Offscreen FBO ONLY when line needs animated sweep OR animated gradient shimmer!
-        // Static multi-stop gradients on inactive/static lines use TextStyle(brush = staticTextBrush) directly (zero Offscreen FBO).
-        val needsOffscreenForeground = useKaraokeSweep || gradientPainter.shimmerEnabled
-        val staticTextBrush = if (!needsOffscreenForeground) gradientPainter.staticTextBrush else null
-        val beamGlintColor = remember(resolvedPalette.isDarkText, resolvedPalette.glowColor) {
-            if (resolvedPalette.isDarkText) {
-                resolvedPalette.glowColor.copy(alpha = 0.28f)
-            } else {
-                Color.White.copy(alpha = 0.24f)
+                    if (useKaraokeSweep) {
+                        drawKaraokeBeamSweepMask(
+                            textLayout = layout,
+                            continuousProgress = schedule.evalContinuousProgress(effectivePosMsState.value),
+                            sungAlpha = glowAlpha,
+                            unsungAlpha = 0f,
+                            featherPx = featherPx,
+                            glintColor = Color.Transparent,
+                            shaderCache = glowSweepShaderCache,
+                            padLeftPx = padHorizontalPx,
+                            padTopPx = padVerticalPx
+                        )
+                    }
+                }
             }
         }
 
-        Box(modifier = rowModifier) {
-            if (showGlowLayer) {
-                // Single blurred glow layer even for BRIGHT (merges radius & alpha to avoid stacked double RenderEffects)
-                val effectiveBlurDp = if (isApi31Plus) {
-                    maxOf(glowSpec.primaryBlurDp, glowSpec.secondaryBlurDp)
-                } else {
-                    0f
-                }
-                val effectiveGlowAlpha = when {
-                    !isApi31Plus -> glowSpec.fallbackAlpha
-                    glowSpec.secondaryAlpha > 0f -> (glowSpec.primaryAlpha + glowSpec.secondaryAlpha * 0.72f).coerceAtMost(0.36f)
-                    else -> glowSpec.primaryAlpha
-                }
-                LyricGlowTextLayer(
-                    text = line.text,
-                    textAlign = textAlign,
-                    fontSp = fontSp,
-                    lineHeightSp = lineHeightSp,
-                    fontWeight = textWeight,
-                    blurDp = effectiveBlurDp,
-                    layerAlpha = effectiveGlowAlpha,
-                    glowColor = resolvedPalette.glowColor,
-                    glowAlphaMultiplier = resolvedPalette.glowAlphaMultiplier,
-                    fallbackBlurPx = glowSpec.fallbackBlurPx,
-                    glowFactorAnim = glowFactorAnim,
-                    useKaraokeMask = useKaraokeSweep,
-                    schedule = schedule,
-                    effectivePosMsState = effectivePosMsState,
-                    featherPx = featherPx
-                )
-            }
-
-            val foregroundModifier = if (needsOffscreenForeground) {
+        val foregroundModifier = when {
+            isWordSegmentedActive -> {
                 Modifier
                     .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp)
+                    .let { m ->
+                        if (needsOffscreenForeground) {
+                            m.graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+                        } else {
+                            m
+                        }
+                    }
+                    .drawWithContent {
+                        val layout = foregroundLayout
+                        val geom = cachedWordGeometry
+                        if (layout != null && geom != null) {
+                            val pos = effectivePosMsState.value
+                            val baseInk = if (gradientPainter.requiresShaderFill) Color.White else resolvedPalette.primaryColor
+                            for (slice in geom.slices) {
+                                val p = schedule.evalWordProgress(slice.wordOrdinal, pos)
+                                val wordAlpha: Float
+                                val ty: Float
+                                val ws: Float
+                                if (isKineticBounce) {
+                                    val impulse = computeKineticImpulse(p)
+                                    ty = -2.8.dp.toPx() * impulse
+                                    ws = 1f + 0.055f * impulse
+                                    wordAlpha = (0.42f + 0.58f * p).coerceIn(0f, 1f)
+                                } else {
+                                    val pulse = sin(p * PI.toFloat()).coerceIn(0f, 1f)
+                                    ty = 0f
+                                    ws = 1f + 0.038f * pulse + 0.015f * p
+                                    wordAlpha = (0.40f + 0.60f * p).coerceIn(0f, 1f)
+                                }
+                                clipRect(
+                                    left = slice.clipLeft,
+                                    top = slice.clipTop,
+                                    right = slice.clipRight,
+                                    bottom = slice.clipBottom
+                                ) {
+                                    withTransform({
+                                        translate(0f, ty)
+                                        scale(ws, ws, Offset(slice.pivotX, slice.pivotY))
+                                    }) {
+                                        layout.multiParagraph.paint(
+                                            canvas = drawContext.canvas,
+                                            color = baseInk.copy(alpha = wordAlpha)
+                                        )
+                                    }
+                                }
+                            }
+                            if (gradientPainter.requiresShaderFill) {
+                                with(gradientPainter) {
+                                    drawTextGradientFill(BlendMode.SrcIn)
+                                }
+                            }
+                        }
+                    }
+            }
+
+            needsOffscreenForeground -> {
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp)
                     .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
                     .drawWithContent {
                         drawContent()
@@ -3598,11 +3982,7 @@ private fun SyncedLyricLineRow(
                                         shaderCache = sweepShaderCache
                                     )
                                 } else {
-                                    val geom = cachedLetterGeometry ?: LetterCascadeGeometry.fromLayout(
-                                        layout = layout,
-                                        widthPx = size.width,
-                                        heightPx = size.height
-                                    ).also { cachedLetterGeometry = it }
+                                    val geom = cachedLetterGeometry ?: return@drawWithContent
                                     drawLetterCascadeMask(
                                         geometry = geom,
                                         charCursor = schedule.evalCharCursor(pos),
@@ -3614,34 +3994,39 @@ private fun SyncedLyricLineRow(
                             }
                         }
                     }
-            } else {
-                Modifier.fillMaxWidth()
             }
 
-            val baseTextStyle = MaterialTheme.typography.titleLarge.copy(
-                fontSize = fontSp,
-                lineHeight = lineHeightSp,
-                fontWeight = textWeight
-            )
-            val resolvedStyle = when {
-                needsOffscreenForeground -> baseTextStyle.copy(color = Color.White)
-                staticTextBrush != null -> baseTextStyle.copy(brush = staticTextBrush)
-                else -> baseTextStyle.copy(color = resolvedPalette.primaryColor)
+            else -> {
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp)
             }
-
-            Text(
-                text = line.text,
-                textAlign = textAlign,
-                onTextLayout = {
-                    if (useKaraokeSweep) {
-                        foregroundLayout = it
-                        cachedLetterGeometry = null
-                    }
-                },
-                style = resolvedStyle,
-                modifier = foregroundModifier
-            )
         }
+
+        val baseTextStyle = MaterialTheme.typography.titleLarge.copy(
+            fontSize = fontSp,
+            lineHeight = lineHeightSp,
+            fontWeight = textWeight
+        )
+        val resolvedStyle = when {
+            isWordSegmentedActive -> baseTextStyle.copy(color = Color.Transparent)
+            needsOffscreenForeground -> baseTextStyle.copy(color = Color.White)
+            staticTextBrush != null -> baseTextStyle.copy(brush = staticTextBrush)
+            isActive -> baseTextStyle.copy(color = resolvedPalette.primaryColor)
+            else -> baseTextStyle.copy(color = resolvedPalette.inactiveColor)
+        }
+
+        Text(
+            text = line.text,
+            textAlign = textAlign,
+            onTextLayout = { layoutResult ->
+                if (foregroundLayout !== layoutResult) {
+                    foregroundLayout = layoutResult
+                }
+            },
+            style = resolvedStyle,
+            modifier = foregroundModifier
+        )
     }
 }
 
@@ -4624,30 +5009,3 @@ private fun InfoRow(label: String, value: String) {
         )
     }
 }
-
-private fun Modifier.lyricsVerticalEdgeFade(
-    fadeTopDp: Dp = 24.dp,
-    fadeBottomDp: Dp = 24.dp
-): Modifier = this
-    .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
-    .drawWithContent {
-        drawContent()
-        val h = size.height.coerceAtLeast(1f)
-        val topFrac = if (fadeTopDp > 0.dp) (fadeTopDp.toPx() / h).coerceIn(0f, 0.30f) else 0f
-        val bottomFrac = if (fadeBottomDp > 0.dp) {
-            (1f - (fadeBottomDp.toPx() / h).coerceIn(0f, 0.30f)).coerceIn(topFrac + 0.01f, 1f)
-        } else {
-            1f
-        }
-        val topEdge = if (fadeTopDp > 0.dp) Color.Transparent else Color.Black
-        val bottomEdge = if (fadeBottomDp > 0.dp) Color.Transparent else Color.Black
-        drawRect(
-            brush = Brush.verticalGradient(
-                0.0f to topEdge,
-                topFrac to Color.Black,
-                bottomFrac to Color.Black,
-                1.0f to bottomEdge
-            ),
-            blendMode = BlendMode.DstIn
-        )
-    }
