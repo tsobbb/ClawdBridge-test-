@@ -2185,4 +2185,72 @@ class ExampleUnitTest {
         assertTrue(kotlin.math.abs(fA.x2 - fB.x2) > 0.05f || kotlin.math.abs(fA.y2 - fB.y2) > 0.05f)
         assertTrue(listOf(fA.x0, fA.x1, fA.x2, fA.x3, fA.x4, fA.x5, fA.y0, fA.y1, fA.y2, fA.y3, fA.y4, fA.y5).all { kotlin.math.abs(it) <= 1.0f })
     }
+
+    @Test
+    fun `verify AppleMusicCoverBackdrop 128x128 color map preserves true black and bright contrast`() {
+        val size = com.example.media.ArtworkBlurHelper.APPLE_LIQUID_MAP_SIZE
+
+        // 1. 50% pure #000000 + 50% pure #FFFFFF contrasting cover
+        val bwPixels = IntArray(size * size) { idx ->
+            val x = idx % size
+            if (x < size / 2) 0xFF000000.toInt() else 0xFFFFFFFF.toInt()
+        }
+        val bwMap = com.example.media.ArtworkBlurHelper.buildContrastiveLiquidColorMapPixels(bwPixels, size, size)
+        assertEquals(size * size, bwMap.size)
+        var bwMinLum = 1f
+        var bwMaxLum = 0f
+        for (p in bwMap) {
+            val r = ((p shr 16) and 0xFF) / 255f
+            val g = ((p shr 8) and 0xFF) / 255f
+            val b = (p and 0xFF) / 255f
+            val lum = 0.2126f * r + 0.7152f * g + 0.0722f * b
+            if (lum < bwMinLum) bwMinLum = lum
+            if (lum > bwMaxLum) bwMaxLum = lum
+        }
+        assertTrue("B&W liquid color map must keep true black shadow pixels < 0.08 (was $bwMinLum)", bwMinLum < 0.08f)
+        assertTrue("B&W liquid color map must keep bright highlight pixels > 0.35 (was $bwMaxLum)", bwMaxLum > 0.35f)
+        assertTrue("B&W liquid color map contrast span must remain wide, not flat gray", bwMaxLum - bwMinLum > 0.75f)
+
+        // 2. 50% pure #000000 + 50% pure #FF0000 red cover
+        val brPixels = IntArray(size * size) { idx ->
+            val y = idx / size
+            if (y < size / 2) 0xFF000000.toInt() else 0xFFFF0000.toInt()
+        }
+        val brMap = com.example.media.ArtworkBlurHelper.buildContrastiveLiquidColorMapPixels(brPixels, size, size)
+        var brMinLum = 1f
+        var brMaxRed = 0f
+        for (p in brMap) {
+            val r = ((p shr 16) and 0xFF) / 255f
+            val g = ((p shr 8) and 0xFF) / 255f
+            val b = (p and 0xFF) / 255f
+            val lum = 0.2126f * r + 0.7152f * g + 0.0722f * b
+            if (lum < brMinLum) brMinLum = lum
+            if (r > brMaxRed) brMaxRed = r
+        }
+        assertTrue("Black+Red color map must keep true black shadow pixels < 0.08 (was $brMinLum)", brMinLum < 0.08f)
+        assertTrue("Black+Red color map must preserve vivid red pixels > 0.85 (was $brMaxRed)", brMaxRed > 0.85f)
+
+        // 3. Fallback palette extraction on 50% #000000 + 50% #FFFFFF keeps dark < 0.08 and bright > 0.35
+        val bwFallback = com.example.ui.theme.computeAppleMusicLiquidPalette(
+            isTrackActive = true,
+            accentColorHex = "#FFFFFF",
+            accentColorsHex = listOf("#000000", "#FFFFFF"),
+            extendedColorsHex = listOf("#000000", "#FFFFFF"),
+            gridColorsHex = listOf("#000000", "#000000", "#FFFFFF", "#000000", "#808080", "#FFFFFF", "#000000", "#FFFFFF", "#FFFFFF"),
+            vibrancyFloat = 0.55f
+        )
+        val fbLums = bwFallback.map { 0.2126f * it.red + 0.7152f * it.green + 0.0722f * it.blue }
+        assertTrue("Fallback palette must preserve dark black < 0.08", fbLums.any { it < 0.08f })
+        assertTrue("Fallback palette must preserve bright > 0.35", fbLums.any { it > 0.35f })
+
+        // 4. Verify 4 shader sample layers use distinct scales and opposing drift motions
+        val lT0 = com.example.ui.theme.computeAppleLiquidSampleLayers(0.0f)
+        val lT1 = com.example.ui.theme.computeAppleLiquidSampleLayers(3.5f)
+        assertEquals(4, lT0.size)
+        val scales = lT0.map { kotlin.math.hypot(it.cosScale, it.sinScale) }
+        assertTrue("Layers must span distinct scales (0.68x..1.58x)", scales.max() - scales.min() > 0.7f)
+        assertTrue("Layer centers must drift over time", (0 until 4).all { i ->
+            kotlin.math.abs(lT0[i].cx - lT1[i].cx) > 0.02f || kotlin.math.abs(lT0[i].cy - lT1[i].cy) > 0.02f
+        })
+    }
 }

@@ -513,6 +513,166 @@ object ArtworkBlurHelper {
     const val APPLE_BLUR_RADIUS = 7
     const val APPLE_BLUR_PASSES = 3
 
+    const val APPLE_LIQUID_MAP_SIZE = 128
+    const val APPLE_LIQUID_BLUR_RADIUS = 5
+    const val APPLE_LIQUID_BLUR_PASSES = 2
+
+    /**
+     * Pure-JVM clamped separable Float-space blur producing a smooth yet high-contrast
+     * cover color map without lifting black points or adding baked low-res noise.
+     */
+    fun buildContrastiveLiquidColorMapPixels(
+        pixels: IntArray,
+        width: Int,
+        height: Int,
+        radius: Int = APPLE_LIQUID_BLUR_RADIUS,
+        passes: Int = APPLE_LIQUID_BLUR_PASSES,
+        onStepCheck: (() -> Unit)? = null
+    ): IntArray {
+        val len = width * height
+        if (width <= 1 || height <= 1 || pixels.size < len) return pixels.copyOf()
+
+        val rBuf = FloatArray(len)
+        val gBuf = FloatArray(len)
+        val bBuf = FloatArray(len)
+        for (i in 0 until len) {
+            val p = pixels[i]
+            rBuf[i] = ((p shr 16) and 0xFF) / 255f
+            gBuf[i] = ((p shr 8) and 0xFF) / 255f
+            bBuf[i] = (p and 0xFF) / 255f
+        }
+
+        val tmpR = FloatArray(len)
+        val tmpG = FloatArray(len)
+        val tmpB = FloatArray(len)
+        val r = radius.coerceIn(1, 32)
+        val passCount = passes.coerceIn(1, 4)
+        val invDiv = 1.0 / (r * 2 + 1)
+
+        repeat(passCount) {
+            onStepCheck?.invoke()
+            // Horizontal clamped separable box pass
+            for (y in 0 until height) {
+                val rowOffset = y * width
+                var rSum = 0.0
+                var gSum = 0.0
+                var bSum = 0.0
+                for (kx in -r..r) {
+                    val sx = kx.coerceIn(0, width - 1)
+                    val idx = rowOffset + sx
+                    rSum += rBuf[idx]
+                    gSum += gBuf[idx]
+                    bSum += bBuf[idx]
+                }
+                for (x in 0 until width) {
+                    val dstIdx = rowOffset + x
+                    tmpR[dstIdx] = (rSum * invDiv).toFloat()
+                    tmpG[dstIdx] = (gSum * invDiv).toFloat()
+                    tmpB[dstIdx] = (bSum * invDiv).toFloat()
+
+                    val outX = (x - r).coerceIn(0, width - 1)
+                    val inX = (x + r + 1).coerceIn(0, width - 1)
+                    val outIdx = rowOffset + outX
+                    val inIdx = rowOffset + inX
+                    rSum += rBuf[inIdx] - rBuf[outIdx]
+                    gSum += gBuf[inIdx] - gBuf[outIdx]
+                    bSum += bBuf[inIdx] - bBuf[outIdx]
+                }
+            }
+
+            onStepCheck?.invoke()
+            // Vertical clamped separable box pass
+            for (x in 0 until width) {
+                var rSum = 0.0
+                var gSum = 0.0
+                var bSum = 0.0
+                for (ky in -r..r) {
+                    val sy = ky.coerceIn(0, height - 1)
+                    val idx = sy * width + x
+                    rSum += tmpR[idx]
+                    gSum += tmpG[idx]
+                    bSum += tmpB[idx]
+                }
+                for (y in 0 until height) {
+                    val dstIdx = y * width + x
+                    rBuf[dstIdx] = (rSum * invDiv).toFloat()
+                    gBuf[dstIdx] = (gSum * invDiv).toFloat()
+                    bBuf[dstIdx] = (bSum * invDiv).toFloat()
+
+                    val outY = (y - r).coerceIn(0, height - 1)
+                    val inY = (y + r + 1).coerceIn(0, height - 1)
+                    val outIdx = outY * width + x
+                    val inIdx = inY * width + x
+                    rSum += tmpR[inIdx] - tmpR[outIdx]
+                    gSum += tmpG[inIdx] - tmpG[outIdx]
+                    bSum += tmpB[inIdx] - tmpB[outIdx]
+                }
+            }
+        }
+
+        val out = IntArray(len)
+        for (i in 0 until len) {
+            val rByte = (rBuf[i].coerceIn(0f, 1f) * 255f + 0.5f).toInt().coerceIn(0, 255)
+            val gByte = (gBuf[i].coerceIn(0f, 1f) * 255f + 0.5f).toInt().coerceIn(0, 255)
+            val bByte = (bBuf[i].coerceIn(0f, 1f) * 255f + 0.5f).toInt().coerceIn(0, 255)
+            out[i] = (0xFF shl 24) or (rByte shl 16) or (gByte shl 8) or bByte
+        }
+        return out
+    }
+
+    /**
+     * Prepares a 128x128 smooth, high-contrast ARGB_8888 cover map for AppleMusicCoverBackdrop's
+     * TileMode.MIRROR RuntimeShader. Preserves true #000000 shadows and bright/saturated highlights
+     * while dissolving sharp text and edges.
+     */
+    fun createContrastiveLiquidColorMap(
+        source: Bitmap,
+        size: Int = APPLE_LIQUID_MAP_SIZE,
+        radius: Int = APPLE_LIQUID_BLUR_RADIUS,
+        passes: Int = APPLE_LIQUID_BLUR_PASSES,
+        onStepCheck: (() -> Unit)? = null
+    ): Bitmap {
+        val safeSize = size.coerceIn(64, 256)
+        val sw = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O &&
+            source.config == Bitmap.Config.HARDWARE
+        ) {
+            source.copy(Bitmap.Config.ARGB_8888, false)
+        } else {
+            source
+        }
+
+        val srcW = sw.width.coerceAtLeast(1)
+        val srcH = sw.height.coerceAtLeast(1)
+        val cropSide = min(srcW, srcH)
+        val cropLeft = (srcW - cropSide) / 2
+        val cropTop = (srcH - cropSide) / 2
+
+        val mapBmp = Bitmap.createBitmap(safeSize, safeSize, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(mapBmp)
+        canvas.drawColor(android.graphics.Color.BLACK)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        canvas.drawBitmap(
+            sw,
+            Rect(cropLeft, cropTop, cropLeft + cropSide, cropTop + cropSide),
+            Rect(0, 0, safeSize, safeSize),
+            paint
+        )
+        if (sw !== source && !sw.isRecycled) sw.recycle()
+
+        val pixels = IntArray(safeSize * safeSize)
+        mapBmp.getPixels(pixels, 0, safeSize, 0, 0, safeSize, safeSize)
+        val blurred = buildContrastiveLiquidColorMapPixels(
+            pixels = pixels,
+            width = safeSize,
+            height = safeSize,
+            radius = radius,
+            passes = passes,
+            onStepCheck = onStepCheck
+        )
+        mapBmp.setPixels(blurred, 0, safeSize, 0, 0, safeSize, safeSize)
+        return mapBmp
+    }
+
     data class TextureLuminanceMetrics(
         val meanLuminance: Float,
         val brightFraction: Float,
