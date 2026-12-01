@@ -2142,4 +2142,47 @@ class ExampleUnitTest {
         )
         assertTrue(customGrad.isGradient && customGrad.colors.size == 2)
     }
+
+    @Test
+    fun `verify AppleMusicCoverBackdrop 6-color liquid palette preserves blacks and Lissajous motion diverges`() {
+        // 1. Monochrome / dark cover keeps true deep blacks (not mid-gray fog) and zero chroma saturation
+        val monoPalette = com.example.ui.theme.computeAppleMusicLiquidPalette(
+            isTrackActive = true,
+            accentColorHex = "#E5E5E5",
+            accentColorsHex = listOf("#141414", "#737373", "#E5E5E5"),
+            extendedColorsHex = listOf("#181818", "#525252", "#A8A8A8"),
+            gridColorsHex = listOf("#0B0B0C", "#161618", "#2E2E30", "#0E0E10", "#68686C", "#9A9AA0", "#111112", "#38383B", "#080809"),
+            vibrancyFloat = 0.55f
+        )
+        assertEquals(6, monoPalette.size)
+        val monoLum0 = 0.2126f * monoPalette[0].red + 0.7152f * monoPalette[0].green + 0.0722f * monoPalette[0].blue
+        val monoLum3 = 0.2126f * monoPalette[3].red + 0.7152f * monoPalette[3].green + 0.0722f * monoPalette[3].blue
+        assertTrue("Shadow mass A must stay genuine deep black on B&W cover (lum=$monoLum0)", monoLum0 < 0.06f)
+        assertTrue("Shadow mass B must stay genuine deep black on B&W cover (lum=$monoLum3)", monoLum3 < 0.10f)
+        val monoLum4 = 0.2126f * monoPalette[4].red + 0.7152f * monoPalette[4].green + 0.0722f * monoPalette[4].blue
+        assertTrue("B&W contrast range between shadow & highlight wave must stay wide", monoLum4 - monoLum0 > 0.35f)
+
+        // 2. Dark + red + cyan spatial cover keeps real dark shadow anchors AND vibrant contrasting waves
+        val vividPalette = com.example.ui.theme.computeAppleMusicLiquidPalette(
+            isTrackActive = true,
+            accentColorHex = "#DC2626",
+            accentColorsHex = listOf("#DC2626", "#06B6D4", "#090B10"),
+            extendedColorsHex = listOf("#DC2626", "#06B6D4", "#F59E0B", "#0B0D12"),
+            gridColorsHex = listOf("#090B0F", "#B91C1C", "#08090D", "#DC2626", "#101218", "#06B6D4", "#0A0C10", "#EF4444", "#07090C"),
+            vibrancyFloat = 0.70f
+        )
+        assertEquals(6, vividPalette.size)
+        val darkLum0 = 0.2126f * vividPalette[0].red + 0.7152f * vividPalette[0].green + 0.0722f * vividPalette[0].blue
+        assertTrue("Dark+crimson cover must keep true dark shadow anchor (lum=$darkLum0)", darkLum0 < 0.07f)
+        assertTrue("Dominant wave must preserve strong red channel", vividPalette[1].red > vividPalette[1].blue + 0.20f)
+        assertTrue("Contrasting wave must pull distinct non-red cyan/amber tone", vividPalette[2].green > 0.35f || vividPalette[2].blue > 0.35f)
+
+        // 3. Lissajous motion frames keep all 6 blobs bounded and moving non-identically over time
+        val fA = com.example.ui.theme.computeAppleLiquidMotionFrame(1.5f)
+        val fB = com.example.ui.theme.computeAppleLiquidMotionFrame(4.2f)
+        assertTrue(kotlin.math.abs(fA.x0 - fB.x0) > 0.05f || kotlin.math.abs(fA.y0 - fB.y0) > 0.05f)
+        assertTrue(kotlin.math.abs(fA.x1 - fB.x1) > 0.05f || kotlin.math.abs(fA.y1 - fB.y1) > 0.05f)
+        assertTrue(kotlin.math.abs(fA.x2 - fB.x2) > 0.05f || kotlin.math.abs(fA.y2 - fB.y2) > 0.05f)
+        assertTrue(listOf(fA.x0, fA.x1, fA.x2, fA.x3, fA.x4, fA.x5, fA.y0, fA.y1, fA.y2, fA.y3, fA.y4, fA.y5).all { kotlin.math.abs(it) <= 1.0f })
+    }
 }

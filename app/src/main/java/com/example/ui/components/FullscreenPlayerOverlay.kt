@@ -181,7 +181,7 @@ import com.example.state.PlayerCoverStyle
 import com.example.state.PlayerLyricsUiState
 import com.example.state.PlayerStyleConfig
 import com.example.state.PlayerTitleAlignment
-import com.example.ui.theme.AppleMusicCoverBackdrop
+import com.example.ui.theme.BlurredCoverBackdrop
 import com.example.ui.theme.ContrastGuard
 import com.example.ui.theme.HairlineDivider
 import com.example.ui.theme.JetBrainsMonoFontFamily
@@ -1044,7 +1044,7 @@ private fun PlayerDynamicBackdrop(
         }
         PlayerBackgroundMode.BLUR -> {
             val playerTopScrim = (0.24f * scalars.scrimMultiplier).coerceIn(0.08f, 0.42f)
-            AppleMusicCoverBackdrop(
+            BlurredCoverBackdrop(
                 palette = livingPalette,
                 topScrimAlphaOverride = playerTopScrim,
                 preferLightBackdrop = preferLightBackdrop
