@@ -190,11 +190,14 @@ import com.example.state.PlayerCoverStyle
 import com.example.state.PlayerLyricsUiState
 import com.example.state.PlayerStyleConfig
 import com.example.state.PlayerTitleAlignment
+import com.example.ui.theme.BackdropTextZoneMode
 import com.example.ui.theme.BlurredCoverBackdrop
 import com.example.ui.theme.ContrastGuard
 import com.example.ui.theme.HairlineDivider
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.LivingPaletteState
+import com.example.ui.theme.computeAdaptiveBackdropScrimAlpha
+import com.example.ui.theme.computeBlurBackdropScrimStops
 import com.example.ui.theme.MintCta
 import com.example.ui.theme.NestedSurface
 import com.example.ui.theme.SecondaryGlass
@@ -764,6 +767,7 @@ private fun FullscreenPlayerContent(
             backgroundVibrancyFloat = backgroundVibrancyFloat,
             livingPalette = livingPalette,
             artworkImage = validBitmap,
+            isLyricsMode = isLyricsMode,
             preferLightBackdrop = preferLightBackdrop
         )
 
@@ -1022,6 +1026,7 @@ private fun PlayerDynamicBackdrop(
     backgroundVibrancyFloat: Float,
     livingPalette: LivingPaletteState,
     artworkImage: androidx.compose.ui.graphics.ImageBitmap?,
+    isLyricsMode: Boolean = false,
     preferLightBackdrop: Boolean = false
 ) {
     val scalars = ContrastGuard.computeVibrancyScalars(backgroundVibrancyFloat)
@@ -1041,6 +1046,42 @@ private fun PlayerDynamicBackdrop(
                             )
                         )
                 )
+            } else if (livingPalette.backgroundStyle == com.example.state.BackgroundStyle.BLUR) {
+                val playerTopScrim = (0.24f * scalars.scrimMultiplier).coerceIn(0.08f, 0.42f)
+                val adaptiveScrim = remember(
+                    livingPalette.isBrightCover,
+                    livingPalette.backdropMeanLuminance,
+                    livingPalette.backdropBrightFraction,
+                    livingPalette.backdropPeakLuminance,
+                    backgroundVibrancyFloat,
+                    playerTopScrim
+                ) {
+                    computeAdaptiveBackdropScrimAlpha(
+                        isBrightCover = livingPalette.isBrightCover,
+                        meanLuminance = livingPalette.backdropMeanLuminance,
+                        brightFraction = livingPalette.backdropBrightFraction,
+                        peakLuminance = livingPalette.backdropPeakLuminance,
+                        vibrancyFloat = backgroundVibrancyFloat,
+                        scrimFloorOverride = playerTopScrim,
+                        preferLightBackdrop = false
+                    )
+                }
+                val stops = remember(isLyricsMode, adaptiveScrim) {
+                    computeBlurBackdropScrimStops(
+                        textZoneMode = if (isLyricsMode) {
+                            BackdropTextZoneMode.PLAYER_LYRICS_FULL
+                        } else {
+                            BackdropTextZoneMode.PLAYER_COVER_TEXT_ZONES
+                        },
+                        scrimAlpha = adaptiveScrim,
+                        preferLightBackdrop = false
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Brush.verticalGradient(colorStops = stops))
+                )
             } else {
                 // Adaptive veil over the single root LivingAuroraBackdrop (zero duplicate shader render!)
                 val veilAlpha = (0.18f * scalars.scrimMultiplier).coerceIn(0.05f, 0.34f)
@@ -1056,7 +1097,12 @@ private fun PlayerDynamicBackdrop(
             BlurredCoverBackdrop(
                 palette = livingPalette,
                 topScrimAlphaOverride = playerTopScrim,
-                preferLightBackdrop = preferLightBackdrop
+                preferLightBackdrop = preferLightBackdrop,
+                textZoneMode = if (isLyricsMode) {
+                    BackdropTextZoneMode.PLAYER_LYRICS_FULL
+                } else {
+                    BackdropTextZoneMode.PLAYER_COVER_TEXT_ZONES
+                }
             )
         }
         PlayerBackgroundMode.SOLID -> {

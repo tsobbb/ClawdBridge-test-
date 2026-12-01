@@ -1254,7 +1254,11 @@ fun LivingAuroraBackdrop(
             HypnoticMeshSilkBackdrop(palette = palette, modifier = modifier)
         }
         BackgroundStyle.BLUR -> {
-            BlurredCoverBackdrop(palette = palette, modifier = modifier)
+            BlurredCoverBackdrop(
+                palette = palette,
+                modifier = modifier,
+                textZoneMode = BackdropTextZoneMode.DASHBOARD_EDGES
+            )
         }
     }
 }
@@ -1931,6 +1935,67 @@ internal fun computeBlurMotionFrame(t: Float): BlurMotionFrame {
     )
 }
 
+internal enum class BackdropTextZoneMode {
+    DASHBOARD_EDGES,
+    PLAYER_COVER_TEXT_ZONES,
+    PLAYER_LYRICS_FULL
+}
+
+/**
+ * Computes localized vertical scrim stops so BlurredCoverBackdrop darkens ONLY zones where text
+ * sits directly on the background (top/bottom edges on dashboard, header + bottom controls on player
+ * cover screen, or lyrics body when white lyrics are displayed over a bright cover).
+ */
+internal fun computeBlurBackdropScrimStops(
+    textZoneMode: BackdropTextZoneMode,
+    scrimAlpha: Float,
+    preferLightBackdrop: Boolean
+): Array<Pair<Float, Color>> {
+    val scrimColor = Color(0xFF060709)
+    return when (textZoneMode) {
+        BackdropTextZoneMode.DASHBOARD_EDGES -> {
+            val topAlpha = (0.08f + scrimAlpha * 0.22f).coerceIn(0.06f, 0.26f)
+            val bottomAlpha = (0.10f + scrimAlpha * 0.24f).coerceIn(0.08f, 0.28f)
+            arrayOf(
+                0.00f to scrimColor.copy(alpha = topAlpha),
+                0.18f to Color.Transparent,
+                0.80f to Color.Transparent,
+                1.00f to scrimColor.copy(alpha = bottomAlpha)
+            )
+        }
+        BackdropTextZoneMode.PLAYER_COVER_TEXT_ZONES -> {
+            val topAlpha = (0.10f + scrimAlpha * 0.28f).coerceIn(0.08f, 0.34f)
+            val bottomMid = (0.14f + scrimAlpha * 0.38f).coerceIn(0.12f, 0.44f)
+            val bottomEnd = (0.20f + scrimAlpha * 0.48f).coerceIn(0.18f, 0.56f)
+            arrayOf(
+                0.00f to scrimColor.copy(alpha = topAlpha),
+                0.16f to Color.Transparent,
+                0.55f to Color.Transparent,
+                0.72f to scrimColor.copy(alpha = bottomMid),
+                1.00f to scrimColor.copy(alpha = bottomEnd)
+            )
+        }
+        BackdropTextZoneMode.PLAYER_LYRICS_FULL -> {
+            if (preferLightBackdrop) {
+                arrayOf(
+                    0.00f to scrimColor.copy(alpha = 0.14f),
+                    0.16f to Color.Transparent,
+                    0.82f to Color.Transparent,
+                    1.00f to scrimColor.copy(alpha = 0.20f)
+                )
+            } else {
+                arrayOf(
+                    0.00f to scrimColor.copy(alpha = (scrimAlpha * 0.88f).coerceIn(0.14f, 0.62f)),
+                    0.15f to scrimColor.copy(alpha = (scrimAlpha * 0.66f).coerceIn(0.08f, 0.50f)),
+                    0.50f to scrimColor.copy(alpha = (scrimAlpha * 0.64f).coerceIn(0.08f, 0.48f)),
+                    0.84f to scrimColor.copy(alpha = (scrimAlpha * 0.72f).coerceIn(0.10f, 0.54f)),
+                    1.00f to scrimColor.copy(alpha = (scrimAlpha * 0.94f).coerceIn(0.16f, 0.66f))
+                )
+            }
+        }
+    }
+}
+
 /**
  * Dual-layer blurred artwork backdrop used for BackgroundStyle.BLUR and PlayerBackgroundMode.BLUR ("Размытие").
  */
@@ -1939,7 +2004,8 @@ internal fun BlurredCoverBackdrop(
     palette: LivingPaletteState,
     modifier: Modifier = Modifier,
     topScrimAlphaOverride: Float? = null,
-    preferLightBackdrop: Boolean = false
+    preferLightBackdrop: Boolean = false,
+    textZoneMode: BackdropTextZoneMode = BackdropTextZoneMode.DASHBOARD_EDGES
 ) {
     val cover = palette.appleMusicCoverBitmap
     val scrimAlpha = remember(
@@ -1960,17 +2026,6 @@ internal fun BlurredCoverBackdrop(
             scrimFloorOverride = topScrimAlphaOverride,
             preferLightBackdrop = preferLightBackdrop
         )
-    }
-    val edgeVignetteAlpha = remember(palette.backdropMeanLuminance, palette.backdropBrightFraction, preferLightBackdrop) {
-        if (preferLightBackdrop) {
-            0.10f
-        } else {
-            val lumLift = max(
-                ((palette.backdropMeanLuminance - 0.24f) / 0.45f).coerceIn(0f, 1f),
-                ((palette.backdropBrightFraction - 0.25f) / 0.55f).coerceIn(0f, 1f)
-            )
-            (0.32f + lumLift * 0.30f).coerceIn(0.30f, 0.68f)
-        }
     }
 
     BoxWithConstraints(
@@ -2026,33 +2081,18 @@ internal fun BlurredCoverBackdrop(
                     }
             )
 
-            // Adaptive vertical scrim + radial obsidian corner vignette guaranteeing text contrast & deep blacks
-            val scrimColorStops = if (preferLightBackdrop) {
-                arrayOf(
-                    0.0f to Color(0xFF060709).copy(alpha = 0.18f),
-                    0.18f to Color(0xFF060709).copy(alpha = (scrimAlpha * 0.45f).coerceIn(0.01f, 0.06f)),
-                    0.80f to Color(0xFF060709).copy(alpha = (scrimAlpha * 0.45f).coerceIn(0.01f, 0.06f)),
-                    1.0f to Color(0xFF060709).copy(alpha = 0.24f)
-                )
-            } else {
-                arrayOf(
-                    0.0f to Color(0xFF060709).copy(alpha = (scrimAlpha * 1.12f).coerceIn(0.16f, 0.80f)),
-                    0.48f to Color(0xFF060709).copy(alpha = (scrimAlpha * 0.78f).coerceIn(0.10f, 0.66f)),
-                    1.0f to Color(0xFF060709).copy(alpha = (scrimAlpha * 1.22f).coerceIn(0.18f, 0.84f))
+            // Text-zone-only protective scrim leaving artwork & dashboard background bright and vivid
+            val scrimColorStops = remember(textZoneMode, scrimAlpha, preferLightBackdrop) {
+                computeBlurBackdropScrimStops(
+                    textZoneMode = textZoneMode,
+                    scrimAlpha = scrimAlpha,
+                    preferLightBackdrop = preferLightBackdrop
                 )
             }
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(Brush.verticalGradient(colorStops = scrimColorStops))
-                    .background(
-                        Brush.radialGradient(
-                            colorStops = arrayOf(
-                                0.35f to Color.Transparent,
-                                1.0f to Color(0xFF060709).copy(alpha = edgeVignetteAlpha)
-                            )
-                        )
-                    )
             )
         } else {
             // Seamless ambient cloud fallback when idle/without decoded cover

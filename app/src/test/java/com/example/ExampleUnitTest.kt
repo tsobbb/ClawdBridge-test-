@@ -1934,6 +1934,41 @@ class ExampleUnitTest {
             scrimFloorOverride = 0.22f
         )
         assertTrue("Bright cover scrim ($brightScrim) must significantly exceed dark cover scrim ($darkScrim) for text contrast", brightScrim >= 0.58f && brightScrim > darkScrim + 0.25f)
+
+        // Dashboard BLUR leaves center 100% un-darkened even on bright covers; darkens only top/bottom edges
+        val dashboardStops = com.example.ui.theme.computeBlurBackdropScrimStops(
+            textZoneMode = com.example.ui.theme.BackdropTextZoneMode.DASHBOARD_EDGES,
+            scrimAlpha = brightScrim,
+            preferLightBackdrop = false
+        )
+        assertEquals(0f, dashboardStops[1].second.alpha, 1e-4f)
+        assertEquals(0f, dashboardStops[2].second.alpha, 1e-4f)
+        assertTrue("Dashboard edges stay gentle (<= 0.30)", dashboardStops[0].second.alpha <= 0.30f && dashboardStops[3].second.alpha <= 0.30f)
+
+        // Cover mode in Player leaves artwork center (0.16..0.55) 100% transparent and protects bottom controls/title
+        val coverStops = com.example.ui.theme.computeBlurBackdropScrimStops(
+            textZoneMode = com.example.ui.theme.BackdropTextZoneMode.PLAYER_COVER_TEXT_ZONES,
+            scrimAlpha = brightScrim,
+            preferLightBackdrop = false
+        )
+        assertEquals(0f, coverStops[1].second.alpha, 1e-4f)
+        assertEquals(0f, coverStops[2].second.alpha, 1e-4f)
+        assertTrue("Bottom cover title/controls zone gets contrast scrim", coverStops.last().second.alpha >= 0.35f)
+
+        // Lyrics mode protects center ONLY when white text needs contrast (preferLightBackdrop == false)
+        val lyricsLightStops = com.example.ui.theme.computeBlurBackdropScrimStops(
+            textZoneMode = com.example.ui.theme.BackdropTextZoneMode.PLAYER_LYRICS_FULL,
+            scrimAlpha = brightScrim,
+            preferLightBackdrop = true
+        )
+        assertEquals(0f, lyricsLightStops[1].second.alpha, 1e-4f)
+        assertEquals(0f, lyricsLightStops[2].second.alpha, 1e-4f)
+        val lyricsWhiteStops = com.example.ui.theme.computeBlurBackdropScrimStops(
+            textZoneMode = com.example.ui.theme.BackdropTextZoneMode.PLAYER_LYRICS_FULL,
+            scrimAlpha = brightScrim,
+            preferLightBackdrop = false
+        )
+        assertTrue("White lyrics mode on bright cover protects center text zone", lyricsWhiteStops[2].second.alpha >= 0.35f)
     }
 
     @Test
