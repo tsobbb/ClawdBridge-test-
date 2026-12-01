@@ -1253,6 +1253,9 @@ fun LivingAuroraBackdrop(
         BackgroundStyle.MESH_SILK -> {
             HypnoticMeshSilkBackdrop(palette = palette, modifier = modifier)
         }
+        BackgroundStyle.BLUR -> {
+            BlurredCoverBackdrop(palette = palette, modifier = modifier)
+        }
     }
 }
 
@@ -1929,7 +1932,7 @@ internal fun computeBlurMotionFrame(t: Float): BlurMotionFrame {
 }
 
 /**
- * Dual-layer blurred artwork backdrop reserved strictly for PlayerBackgroundMode.BLUR ("Размытие").
+ * Dual-layer blurred artwork backdrop used for BackgroundStyle.BLUR and PlayerBackgroundMode.BLUR ("Размытие").
  */
 @Composable
 internal fun BlurredCoverBackdrop(

@@ -489,7 +489,7 @@ class ExampleUnitTest {
 
     @Test
     fun `verify BackgroundStyle enum and 6-color and 3x3 LivingThemeEngine palettes`() {
-        assertEquals(4, com.example.state.BackgroundStyle.entries.size)
+        assertEquals(5, com.example.state.BackgroundStyle.entries.size)
         assertEquals(
             com.example.state.BackgroundStyle.PURE_BLACK,
             com.example.state.BackgroundStyle.fromId("pure_black")
@@ -507,9 +507,24 @@ class ExampleUnitTest {
             com.example.state.BackgroundStyle.fromId("aurora")
         )
         assertEquals(
+            com.example.state.BackgroundStyle.BLUR,
+            com.example.state.BackgroundStyle.fromId("blur")
+        )
+        assertEquals(
             com.example.state.BackgroundStyle.APPLE_MUSIC,
             com.example.state.BackgroundStyle.fromId("unknown_style")
         )
+        assertEquals(
+            com.example.state.PlayerBackgroundMode.BLUR,
+            com.example.state.PlayerBackgroundMode.fromId(null)
+        )
+        assertEquals(
+            com.example.state.LyricsBlurLevel.OFF,
+            com.example.state.LyricsBlurLevel.fromId(null)
+        )
+        val defaultStyle = com.example.state.PlayerStyleConfig()
+        assertEquals(com.example.state.PlayerBackgroundMode.BLUR, defaultStyle.backgroundMode)
+        assertEquals(com.example.state.LyricsBlurLevel.OFF, defaultStyle.lyricsBlurLevel)
 
         val ext = com.example.ui.theme.computeExtendedSixPalette(
             isTrackActive = true,

@@ -39,6 +39,7 @@ enum class BackgroundStyle(val id: String, val label: String) {
     MESH_SILK("mesh_silk", "Mesh Шёлк"),
     APPLE_MUSIC("apple_music", "Apple Music"),
     TONAL("tonal", "Тональный"),
+    BLUR("blur", "Размытие"),
     PURE_BLACK("pure_black", "Чистый чёрный");
 
     companion object {
@@ -47,6 +48,7 @@ enum class BackgroundStyle(val id: String, val label: String) {
                 "mesh_silk", "liquid_silk", "mesh_grid_3x3" -> MESH_SILK
                 "apple_music" -> APPLE_MUSIC
                 "tonal", "aurora" -> TONAL
+                "blur" -> BLUR
                 "pure_black" -> PURE_BLACK
                 else -> APPLE_MUSIC
             }
@@ -99,7 +101,7 @@ enum class LyricsBlurLevel(val id: String, val label: String, val multiplier: Fl
     STRONG("strong", "Сильный", 1.35f);
 
     companion object {
-        fun fromId(id: String?): LyricsBlurLevel = entries.firstOrNull { it.id == id } ?: LIGHT
+        fun fromId(id: String?): LyricsBlurLevel = entries.firstOrNull { it.id == id } ?: OFF
     }
 }
 
@@ -185,12 +187,12 @@ enum class PlayerTitleAlignment(val id: String, val label: String) {
 }
 
 enum class PlayerBackgroundMode(val id: String, val label: String) {
-    GRADIENT("gradient", "Градиент"),
     BLUR("blur", "Размытие"),
+    GRADIENT("gradient", "Градиент"),
     SOLID("solid", "Сплошной");
 
     companion object {
-        fun fromId(id: String?): PlayerBackgroundMode = entries.firstOrNull { it.id == id } ?: GRADIENT
+        fun fromId(id: String?): PlayerBackgroundMode = entries.firstOrNull { it.id == id } ?: BLUR
     }
 }
 
@@ -208,10 +210,10 @@ data class PlayerStyleConfig(
     val titleAlignment: PlayerTitleAlignment = PlayerTitleAlignment.LEFT,
     val swipeCoverToSkip: Boolean = true,
     val wavySeekbarEnabled: Boolean = true,
-    val backgroundMode: PlayerBackgroundMode = PlayerBackgroundMode.GRADIENT,
+    val backgroundMode: PlayerBackgroundMode = PlayerBackgroundMode.BLUR,
     val accentSource: PlayerAccentSource = PlayerAccentSource.COVER,
     val lyricsGlowLevel: LyricsGlowLevel = LyricsGlowLevel.SOFT,
-    val lyricsBlurLevel: LyricsBlurLevel = LyricsBlurLevel.LIGHT,
+    val lyricsBlurLevel: LyricsBlurLevel = LyricsBlurLevel.OFF,
     val lyricsAnimationStyle: LyricsAnimationStyle = LyricsAnimationStyle.KARAOKE_BEAM,
     val lyricsTextAlign: LyricsTextAlign = LyricsTextAlign.LEFT,
     val lyricsTextSize: LyricsTextSize = LyricsTextSize.NORMAL,
@@ -618,7 +620,7 @@ object MediaBridgeStateHolder {
         updatePlayerStyle { current ->
             current.copy(
                 lyricsGlowLevel = LyricsGlowLevel.SOFT,
-                lyricsBlurLevel = LyricsBlurLevel.LIGHT,
+                lyricsBlurLevel = LyricsBlurLevel.OFF,
                 lyricsAnimationStyle = LyricsAnimationStyle.KARAOKE_BEAM,
                 lyricsTextAlign = LyricsTextAlign.LEFT,
                 lyricsTextSize = LyricsTextSize.NORMAL,
