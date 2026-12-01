@@ -48,7 +48,7 @@ enum class BackgroundStyle(val id: String, val label: String) {
                 "apple_music" -> APPLE_MUSIC
                 "tonal", "aurora" -> TONAL
                 "pure_black" -> PURE_BLACK
-                else -> MESH_SILK
+                else -> APPLE_MUSIC
             }
         }
     }
@@ -396,7 +396,7 @@ object MediaBridgeStateHolder {
     private val _dynamicBackgroundEnabled = MutableStateFlow(true)
     val dynamicBackgroundEnabled: StateFlow<Boolean> = _dynamicBackgroundEnabled.asStateFlow()
 
-    private val _backgroundStyle = MutableStateFlow(BackgroundStyle.MESH_SILK)
+    private val _backgroundStyle = MutableStateFlow(BackgroundStyle.APPLE_MUSIC)
     val backgroundStyle: StateFlow<BackgroundStyle> = _backgroundStyle.asStateFlow()
 
     private val _backgroundVibrancy = MutableStateFlow(BackgroundVibrancy.BALANCE)

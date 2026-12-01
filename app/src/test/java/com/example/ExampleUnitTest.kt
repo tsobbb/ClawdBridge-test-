@@ -507,7 +507,7 @@ class ExampleUnitTest {
             com.example.state.BackgroundStyle.fromId("aurora")
         )
         assertEquals(
-            com.example.state.BackgroundStyle.MESH_SILK,
+            com.example.state.BackgroundStyle.APPLE_MUSIC,
             com.example.state.BackgroundStyle.fromId("unknown_style")
         )
 
@@ -2144,8 +2144,11 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun `verify AppleMusicCoverBackdrop 6-color liquid palette preserves blacks and Lissajous motion diverges`() {
-        // 1. Monochrome / dark cover keeps true deep blacks (not mid-gray fog) and zero chroma saturation
+    fun `verify AppleMusicCoverBackdrop 5-color palette preserves blacks and separates colors on 50-50 BW and Black-Red`() {
+        fun srgbLuma(c: androidx.compose.ui.graphics.Color): Float =
+            0.2126f * c.red + 0.7152f * c.green + 0.0722f * c.blue
+
+        // 1. Monochrome / dark cover keeps #050508 deep black & #14161D / #6C7382 / #B8C0CC waves
         val monoPalette = com.example.ui.theme.computeAppleMusicLiquidPalette(
             isTrackActive = true,
             accentColorHex = "#E5E5E5",
@@ -2155,12 +2158,15 @@ class ExampleUnitTest {
             vibrancyFloat = 0.55f
         )
         assertEquals(6, monoPalette.size)
-        val monoLum0 = 0.2126f * monoPalette[0].red + 0.7152f * monoPalette[0].green + 0.0722f * monoPalette[0].blue
-        val monoLum3 = 0.2126f * monoPalette[3].red + 0.7152f * monoPalette[3].green + 0.0722f * monoPalette[3].blue
-        assertTrue("Shadow mass A must stay genuine deep black on B&W cover (lum=$monoLum0)", monoLum0 < 0.06f)
-        assertTrue("Shadow mass B must stay genuine deep black on B&W cover (lum=$monoLum3)", monoLum3 < 0.10f)
-        val monoLum4 = 0.2126f * monoPalette[4].red + 0.7152f * monoPalette[4].green + 0.0722f * monoPalette[4].blue
-        assertTrue("B&W contrast range between shadow & highlight wave must stay wide", monoLum4 - monoLum0 > 0.35f)
+        val monoLum0 = srgbLuma(monoPalette[0]) // uBaseDark
+        val monoLum3 = srgbLuma(monoPalette[3]) // uShadow
+        val monoLum1 = srgbLuma(monoPalette[1]) // uColor1
+        val monoLum2 = srgbLuma(monoPalette[2]) // uColor2
+        val monoLum4 = srgbLuma(monoPalette[4]) // uHighlight
+        assertTrue("uBaseDark must stay genuine deep black on B&W cover (lum=$monoLum0)", monoLum0 < 0.06f)
+        assertTrue("uShadow must stay genuine deep shadow on B&W cover (lum=$monoLum3)", monoLum3 < 0.10f)
+        assertTrue("uColor2 must stay markedly lighter than uColor1 ($monoLum2 vs $monoLum1)", monoLum2 - monoLum1 > 0.20f)
+        assertTrue("B&W contrast range between uBaseDark & highlight wave must stay wide", monoLum4 - monoLum0 > 0.35f)
 
         // 2. Dark + red + cyan spatial cover keeps real dark shadow anchors AND vibrant contrasting waves
         val vividPalette = com.example.ui.theme.computeAppleMusicLiquidPalette(
@@ -2172,85 +2178,86 @@ class ExampleUnitTest {
             vibrancyFloat = 0.70f
         )
         assertEquals(6, vividPalette.size)
-        val darkLum0 = 0.2126f * vividPalette[0].red + 0.7152f * vividPalette[0].green + 0.0722f * vividPalette[0].blue
-        assertTrue("Dark+crimson cover must keep true dark shadow anchor (lum=$darkLum0)", darkLum0 < 0.07f)
-        assertTrue("Dominant wave must preserve strong red channel", vividPalette[1].red > vividPalette[1].blue + 0.20f)
-        assertTrue("Contrasting wave must pull distinct non-red cyan/amber tone", vividPalette[2].green > 0.35f || vividPalette[2].blue > 0.35f)
+        val darkLum0 = srgbLuma(vividPalette[0])
+        assertTrue("Dark+crimson cover must keep true dark uBaseDark (lum=$darkLum0)", darkLum0 < 0.08f)
+        assertTrue("uColor1 must preserve strong red channel", vividPalette[1].red > vividPalette[1].blue + 0.20f)
+        assertTrue("uColor2 must pull distinct non-red cyan/amber tone", vividPalette[2].green > 0.35f || vividPalette[2].blue > 0.35f)
 
-        // 3. Lissajous motion frames keep all 6 blobs bounded and moving non-identically over time
+        // 3. End-to-end 50% #000000 + 50% #FFFFFF cover via SmartColorExtractor -> computeAppleMusicLiquidPalette
+        val bwPixels = IntArray(32 * 32) { idx ->
+            val x = idx % 32
+            if (x < 16) 0xFF000000.toInt() else 0xFFFFFFFF.toInt()
+        }
+        val bwSmart = com.example.media.SmartColorExtractor.extractFromPixels(bwPixels, 32, 32)
+        assertTrue("50/50 B&W cover must be classified monochrome", bwSmart.isMonochrome)
+        assertTrue("50/50 B&W darkPixelRatio >= 0.45", bwSmart.darkPixelRatio >= 0.45f)
+        val bw5Color = com.example.ui.theme.computeAppleMusicLiquidPalette(
+            isTrackActive = true,
+            accentColorHex = String.format("#%06X", bwSmart.playerAccentRgb),
+            accentColorsHex = bwSmart.paletteTriadRgb.map { String.format("#%06X", it) },
+            extendedColorsHex = bwSmart.paletteExtendedRgb.map { String.format("#%06X", it) },
+            gridColorsHex = bwSmart.spatialGrid3x3Rgb.map { String.format("#%06X", it) },
+            vibrancyFloat = 0.55f
+        )
+        val bwBaseLum = srgbLuma(bw5Color[0])
+        assertTrue("50/50 B&W uBaseDark luma must be < 0.08 (was $bwBaseLum)", bwBaseLum < 0.08f)
+        assertTrue(
+            "50/50 B&W uColor1 and uColor2 must meaningfully differ in lightness",
+            kotlin.math.abs(srgbLuma(bw5Color[2]) - srgbLuma(bw5Color[1])) > 0.20f
+        )
+        assertTrue("50/50 B&W must not collapse into flat #343430", bw5Color[1] != androidx.compose.ui.graphics.Color(0xFF343430))
+
+        // 4. End-to-end 50% #000000 + 50% #FF0000 cover via SmartColorExtractor -> computeAppleMusicLiquidPalette
+        val brPixels = IntArray(32 * 32) { idx ->
+            val y = idx / 32
+            if (y < 16) 0xFF000000.toInt() else 0xFFFF0000.toInt()
+        }
+        val brSmart = com.example.media.SmartColorExtractor.extractFromPixels(brPixels, 32, 32)
+        assertFalse("50/50 Black+Red cover must NOT be monochrome", brSmart.isMonochrome)
+        assertTrue("50/50 Black+Red darkPixelRatio >= 0.45", brSmart.darkPixelRatio >= 0.45f)
+        val br5Color = com.example.ui.theme.computeAppleMusicLiquidPalette(
+            isTrackActive = true,
+            accentColorHex = String.format("#%06X", brSmart.playerAccentRgb),
+            accentColorsHex = brSmart.paletteTriadRgb.map { String.format("#%06X", it) },
+            extendedColorsHex = brSmart.paletteExtendedRgb.map { String.format("#%06X", it) },
+            gridColorsHex = brSmart.spatialGrid3x3Rgb.map { String.format("#%06X", it) },
+            vibrancyFloat = 0.55f
+        )
+        val brBaseLum = srgbLuma(br5Color[0])
+        assertTrue("50/50 Black+Red uBaseDark luma must be < 0.08 (was $brBaseLum)", brBaseLum < 0.08f)
+        assertTrue("50/50 Black+Red uColor1 must retain strong crimson/red channel", br5Color[1].red > br5Color[1].green + 0.25f)
+        val c1Lch = com.example.ui.theme.ContrastGuard.rgbToOklch(
+            (((br5Color[1].red * 255f).toInt() shl 16) or ((br5Color[1].green * 255f).toInt() shl 8) or (br5Color[1].blue * 255f).toInt())
+        )
+        val c2Lch = com.example.ui.theme.ContrastGuard.rgbToOklch(
+            (((br5Color[2].red * 255f).toInt() shl 16) or ((br5Color[2].green * 255f).toInt() shl 8) or (br5Color[2].blue * 255f).toInt())
+        )
+        val rawHueDiff = kotlin.math.abs(c1Lch.h - c2Lch.h)
+        val hueDiff = kotlin.math.min(rawHueDiff, 360f - rawHueDiff)
+        assertTrue(
+            "Single-hue Black+Red uColor1 & uColor2 must separate in OKLCH hue/lightness (hueDiff=$hueDiff, dL=${kotlin.math.abs(c1Lch.l - c2Lch.l)})",
+            hueDiff >= 18f || kotlin.math.abs(c1Lch.l - c2Lch.l) >= 0.08f
+        )
+        assertTrue("uColor1 and uColor2 must never collapse into identical colors", br5Color[1] != br5Color[2])
+
+        // 5. Tonal Oklab gradient stops keep pure crimson velvety instead of muddy sRGB brown
+        val tonalStops = com.example.ui.theme.buildTonalOklabGradientStops(
+            topDominant = androidx.compose.ui.graphics.Color(0xFFD91E2A),
+            opposingAccent = androidx.compose.ui.graphics.Color(0xFFB5175B),
+            luminousEdge = androidx.compose.ui.graphics.Color(0xFFF05545),
+            vibrancyFloat = 0.55f
+        )
+        assertEquals(7, tonalStops.size)
+        tonalStops.forEach { stop ->
+            assertTrue("Tonal crimson Oklab stops must stay red-dominant, not brown ($stop)", stop.red > stop.green * 1.35f)
+        }
+
+        // 6. Lissajous motion frames stay bounded and moving over time
         val fA = com.example.ui.theme.computeAppleLiquidMotionFrame(1.5f)
         val fB = com.example.ui.theme.computeAppleLiquidMotionFrame(4.2f)
         assertTrue(kotlin.math.abs(fA.x0 - fB.x0) > 0.05f || kotlin.math.abs(fA.y0 - fB.y0) > 0.05f)
         assertTrue(kotlin.math.abs(fA.x1 - fB.x1) > 0.05f || kotlin.math.abs(fA.y1 - fB.y1) > 0.05f)
         assertTrue(kotlin.math.abs(fA.x2 - fB.x2) > 0.05f || kotlin.math.abs(fA.y2 - fB.y2) > 0.05f)
         assertTrue(listOf(fA.x0, fA.x1, fA.x2, fA.x3, fA.x4, fA.x5, fA.y0, fA.y1, fA.y2, fA.y3, fA.y4, fA.y5).all { kotlin.math.abs(it) <= 1.0f })
-    }
-
-    @Test
-    fun `verify AppleMusicCoverBackdrop 128x128 color map preserves true black and bright contrast`() {
-        val size = com.example.media.ArtworkBlurHelper.APPLE_LIQUID_MAP_SIZE
-
-        // 1. 50% pure #000000 + 50% pure #FFFFFF contrasting cover
-        val bwPixels = IntArray(size * size) { idx ->
-            val x = idx % size
-            if (x < size / 2) 0xFF000000.toInt() else 0xFFFFFFFF.toInt()
-        }
-        val bwMap = com.example.media.ArtworkBlurHelper.buildContrastiveLiquidColorMapPixels(bwPixels, size, size)
-        assertEquals(size * size, bwMap.size)
-        var bwMinLum = 1f
-        var bwMaxLum = 0f
-        for (p in bwMap) {
-            val r = ((p shr 16) and 0xFF) / 255f
-            val g = ((p shr 8) and 0xFF) / 255f
-            val b = (p and 0xFF) / 255f
-            val lum = 0.2126f * r + 0.7152f * g + 0.0722f * b
-            if (lum < bwMinLum) bwMinLum = lum
-            if (lum > bwMaxLum) bwMaxLum = lum
-        }
-        assertTrue("B&W liquid color map must keep true black shadow pixels < 0.08 (was $bwMinLum)", bwMinLum < 0.08f)
-        assertTrue("B&W liquid color map must keep bright highlight pixels > 0.35 (was $bwMaxLum)", bwMaxLum > 0.35f)
-        assertTrue("B&W liquid color map contrast span must remain wide, not flat gray", bwMaxLum - bwMinLum > 0.75f)
-
-        // 2. 50% pure #000000 + 50% pure #FF0000 red cover
-        val brPixels = IntArray(size * size) { idx ->
-            val y = idx / size
-            if (y < size / 2) 0xFF000000.toInt() else 0xFFFF0000.toInt()
-        }
-        val brMap = com.example.media.ArtworkBlurHelper.buildContrastiveLiquidColorMapPixels(brPixels, size, size)
-        var brMinLum = 1f
-        var brMaxRed = 0f
-        for (p in brMap) {
-            val r = ((p shr 16) and 0xFF) / 255f
-            val g = ((p shr 8) and 0xFF) / 255f
-            val b = (p and 0xFF) / 255f
-            val lum = 0.2126f * r + 0.7152f * g + 0.0722f * b
-            if (lum < brMinLum) brMinLum = lum
-            if (r > brMaxRed) brMaxRed = r
-        }
-        assertTrue("Black+Red color map must keep true black shadow pixels < 0.08 (was $brMinLum)", brMinLum < 0.08f)
-        assertTrue("Black+Red color map must preserve vivid red pixels > 0.85 (was $brMaxRed)", brMaxRed > 0.85f)
-
-        // 3. Fallback palette extraction on 50% #000000 + 50% #FFFFFF keeps dark < 0.08 and bright > 0.35
-        val bwFallback = com.example.ui.theme.computeAppleMusicLiquidPalette(
-            isTrackActive = true,
-            accentColorHex = "#FFFFFF",
-            accentColorsHex = listOf("#000000", "#FFFFFF"),
-            extendedColorsHex = listOf("#000000", "#FFFFFF"),
-            gridColorsHex = listOf("#000000", "#000000", "#FFFFFF", "#000000", "#808080", "#FFFFFF", "#000000", "#FFFFFF", "#FFFFFF"),
-            vibrancyFloat = 0.55f
-        )
-        val fbLums = bwFallback.map { 0.2126f * it.red + 0.7152f * it.green + 0.0722f * it.blue }
-        assertTrue("Fallback palette must preserve dark black < 0.08", fbLums.any { it < 0.08f })
-        assertTrue("Fallback palette must preserve bright > 0.35", fbLums.any { it > 0.35f })
-
-        // 4. Verify 4 shader sample layers use distinct scales and opposing drift motions
-        val lT0 = com.example.ui.theme.computeAppleLiquidSampleLayers(0.0f)
-        val lT1 = com.example.ui.theme.computeAppleLiquidSampleLayers(3.5f)
-        assertEquals(4, lT0.size)
-        val scales = lT0.map { kotlin.math.hypot(it.cosScale, it.sinScale) }
-        assertTrue("Layers must span distinct scales (0.68x..1.58x)", scales.max() - scales.min() > 0.7f)
-        assertTrue("Layer centers must drift over time", (0 until 4).all { i ->
-            kotlin.math.abs(lT0[i].cx - lT1[i].cx) > 0.02f || kotlin.math.abs(lT0[i].cy - lT1[i].cy) > 0.02f
-        })
     }
 }

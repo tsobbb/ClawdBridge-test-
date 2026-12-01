@@ -28,11 +28,12 @@ object SmartColorExtractor {
         val paletteTriadRgb: List<Int>,
         val radialAnchorRgbs: List<Int>,
         val paletteExtendedRgb: List<Int> = paletteTriadRgb,
-        val spatialGrid3x3Rgb: List<Int> = List(9) { 0x18181B }
+        val spatialGrid3x3Rgb: List<Int> = List(9) { 0x18181B },
+        val darkPixelRatio: Float = 0f
     )
 
     val MONOCHROME_DOTS_RGB = listOf(0x525252, 0xA3A3A3, 0xF5F5F5)
-    val MONOCHROME_EXTENDED_RGB = listOf(0x181818, 0x333333, 0x525252, 0x7A7A7A, 0xA8A8A8, 0xE5E5E5)
+    val MONOCHROME_EXTENDED_RGB = listOf(0x060606, 0x181818, 0x4E4E4E, 0x7A7A7A, 0xB4B4B4, 0xEBEBEB)
     const val MONOCHROME_ACCENT_RGB = 0xF5F5F5
 
     fun rgbToHsl(rgb: Int): Hsl {
@@ -225,6 +226,7 @@ object SmartColorExtractor {
             )
         }
 
+        val darkRatio = if (totalOpaque > 0) (darkPixelCount.toFloat() / totalOpaque.toFloat()).coerceIn(0f, 1f) else 0f
         val colorfulRatio = colorfulCount.toFloat() / totalOpaque.toFloat()
         val rankedBins = (0 until binCount)
             .filter { binWeight[it] > 0f && binCountPixels[it] > 0 }
@@ -233,11 +235,11 @@ object SmartColorExtractor {
         // Pure B&W / dark-fog / pale-paper cover (< 2% genuinely colorful pixels) -> strict achromatic neutral (S == 0f)
         if (colorfulRatio < 0.02f || rankedBins.isEmpty()) {
             val monoAnchors = anchors.map { a ->
-                val l = rgbToHsl(a).l.coerceIn(0.05f, 0.75f)
+                val l = rgbToHsl(a).l.coerceIn(0.02f, 0.85f)
                 hslToRgb(0f, 0f, l)
             }
             val monoGrid = spatialGrid.map { cell ->
-                val l = rgbToHsl(cell).l.coerceIn(0.08f, 0.72f)
+                val l = rgbToHsl(cell).l.coerceIn(0.02f, 0.85f)
                 hslToRgb(0f, 0f, l)
             }
             return SmartPaletteResult(
@@ -246,7 +248,8 @@ object SmartColorExtractor {
                 paletteTriadRgb = MONOCHROME_DOTS_RGB,
                 radialAnchorRgbs = monoAnchors,
                 paletteExtendedRgb = MONOCHROME_EXTENDED_RGB,
-                spatialGrid3x3Rgb = monoGrid
+                spatialGrid3x3Rgb = monoGrid,
+                darkPixelRatio = darkRatio
             )
         }
 
@@ -390,15 +393,22 @@ object SmartColorExtractor {
                 extended.add(hslToRgb(peakHsl.h, peakHsl.s.coerceIn(0.60f, 0.92f), peakHsl.l.coerceIn(0.42f, 0.65f)))
             }
         }
+        val shadowTargetL = if (darkRatio >= 0.12f) 0.045f else 0.12f
         if (shadowToneRgb != -1) {
             val shadowHsl = rgbToHsl(shadowToneRgb)
-            extended.add(hslToRgb(shadowHsl.h, shadowHsl.s.coerceIn(0.32f, 0.68f), 0.14f))
+            extended.add(
+                hslToRgb(
+                    shadowHsl.h,
+                    shadowHsl.s.coerceIn(0.32f, 0.68f),
+                    if (darkRatio >= 0.12f) min(shadowHsl.l, 0.06f).coerceAtLeast(0.03f) else 0.14f
+                )
+            )
         } else {
-            extended.add(hslToRgb(topHue, (topSat * 0.45f).coerceAtMost(0.45f), 0.14f))
+            extended.add(hslToRgb(topHue, (topSat * 0.45f).coerceAtMost(0.45f), shadowTargetL))
         }
         if (highlightToneRgb != -1) {
             val hlHsl = rgbToHsl(highlightToneRgb)
-            extended.add(hslToRgb(hlHsl.h, hlHsl.s.coerceIn(0.48f, 0.88f), hlHsl.l.coerceIn(0.56f, 0.72f)))
+            extended.add(hslToRgb(hlHsl.h, hlHsl.s.coerceIn(0.48f, 0.88f), hlHsl.l.coerceIn(0.56f, 0.74f)))
         } else {
             extended.add(hslToRgb(topHue, (topSat * 0.58f).coerceIn(0.36f, 0.70f), 0.64f))
         }
@@ -406,7 +416,7 @@ object SmartColorExtractor {
         // Vary depth by Saturation & Lightness strictly within +/- 8 deg (never arbitrary brown/yellow shifts)
         val extendedList = extended.toMutableList()
         val depthVariations = listOf(
-            Triple(0f, (topSat * 0.78f).coerceIn(0.45f, 0.85f), 0.14f),
+            Triple(0f, (topSat * 0.78f).coerceIn(0.45f, 0.85f), shadowTargetL),
             Triple(5f, topSat.coerceIn(0.58f, 0.90f), 0.36f),
             Triple(-5f, (topSat * 0.92f).coerceIn(0.50f, 0.88f), 0.56f),
             Triple(8f, (topSat * 0.65f).coerceIn(0.38f, 0.75f), 0.24f),
@@ -424,7 +434,8 @@ object SmartColorExtractor {
             paletteTriadRgb = dots,
             radialAnchorRgbs = anchors,
             paletteExtendedRgb = extendedList.take(6),
-            spatialGrid3x3Rgb = spatialGrid
+            spatialGrid3x3Rgb = spatialGrid,
+            darkPixelRatio = darkRatio
         )
     }
 }

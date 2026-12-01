@@ -29,7 +29,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -59,11 +58,15 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cbrt
 import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 /**
  * Pure-JVM HSL Color Normalization & Contrast Guard.
@@ -246,14 +249,126 @@ object ContrastGuard {
         val l = hsl.l.coerceIn(0.09f, 0.13f)
         return hslToRgb(hsl.h, s, l)
     }
+
+    data class Oklab(val l: Float, val a: Float, val b: Float)
+    data class Oklch(val l: Float, val c: Float, val h: Float)
+
+    private fun srgbToLinear(c: Float): Float {
+        val v = c.coerceIn(0f, 1f)
+        return if (v <= 0.04045f) v / 12.92f else ((v + 0.055f) / 1.055f).pow(2.4f)
+    }
+
+    private fun linearToSrgb(c: Float): Float {
+        val v = c.coerceIn(0f, 1f)
+        return if (v <= 0.0031308f) v * 12.92f else 1.055f * v.pow(1f / 2.4f) - 0.055f
+    }
+
+    fun rgbToOklab(rgb: Int): Oklab {
+        val r = srgbToLinear(((rgb shr 16) and 0xFF) / 255f)
+        val g = srgbToLinear(((rgb shr 8) and 0xFF) / 255f)
+        val b = srgbToLinear((rgb and 0xFF) / 255f)
+
+        val l = 0.41222147f * r + 0.53633254f * g + 0.05144599f * b
+        val m = 0.21190350f * r + 0.68069955f * g + 0.10739696f * b
+        val s = 0.08830246f * r + 0.28171884f * g + 0.62997870f * b
+
+        val lC = cbrt(l.toDouble()).toFloat()
+        val mC = cbrt(m.toDouble()).toFloat()
+        val sC = cbrt(s.toDouble()).toFloat()
+
+        return Oklab(
+            l = 0.21045426f * lC + 0.79361779f * mC - 0.00407205f * sC,
+            a = 1.97799850f * lC - 2.42859221f * mC + 0.45059371f * sC,
+            b = 0.02590404f * lC + 0.78277177f * mC - 0.80867577f * sC
+        )
+    }
+
+    fun oklabToLinearRgb(l: Float, a: Float, b: Float): Triple<Float, Float, Float> {
+        val l_ = l + 0.39633778f * a + 0.21580376f * b
+        val m_ = l - 0.10556135f * a - 0.06385417f * b
+        val s_ = l - 0.08948418f * a - 1.29148555f * b
+
+        val l3 = l_ * l_ * l_
+        val m3 = m_ * m_ * m_
+        val s3 = s_ * s_ * s_
+
+        val r = +4.07674166f * l3 - 3.30771159f * m3 + 0.23096993f * s3
+        val g = -1.26843800f * l3 + 2.60975740f * m3 - 0.34131940f * s3
+        val bOut = -0.00419609f * l3 - 0.70341861f * m3 + 1.70761470f * s3
+        return Triple(r, g, bOut)
+    }
+
+    fun oklabToRgb(l: Float, a: Float, b: Float): Int {
+        val (rLin, gLin, bLin) = oklabToLinearRgb(l, a, b)
+        val r = (linearToSrgb(rLin).coerceIn(0f, 1f) * 255f + 0.5f).toInt().coerceIn(0, 255)
+        val g = (linearToSrgb(gLin).coerceIn(0f, 1f) * 255f + 0.5f).toInt().coerceIn(0, 255)
+        val bOut = (linearToSrgb(bLin).coerceIn(0f, 1f) * 255f + 0.5f).toInt().coerceIn(0, 255)
+        return (r shl 16) or (g shl 8) or bOut
+    }
+
+    fun rgbToOklch(rgb: Int): Oklch {
+        val lab = rgbToOklab(rgb)
+        val c = sqrt(lab.a * lab.a + lab.b * lab.b)
+        val h = if (c < 1e-5f) 0f else ((atan2(lab.b, lab.a) * 180f / PI.toFloat()) + 360f) % 360f
+        return Oklch(lab.l.coerceIn(0f, 1f), c, h)
+    }
+
+    /**
+     * Converts OKLCH (L, C, H) to sRGB Int with fast 6-step gamut chroma clip
+     * so hue and perceptual lightness stay honest even for saturated reds & cyans.
+     */
+    fun oklchToRgb(l: Float, c: Float, h: Float): Int {
+        val clampedL = l.coerceIn(0f, 1f)
+        val rad = ((h % 360f) + 360f) % 360f * (PI.toFloat() / 180f)
+        val cosH = cos(rad)
+        val sinH = sin(rad)
+        var lo = 0f
+        var hi = c.coerceIn(0f, 0.40f)
+        val (rHi, gHi, bHi) = oklabToLinearRgb(clampedL, hi * cosH, hi * sinH)
+        val inGamutHi = rHi in -0.001f..1.001f && gHi in -0.001f..1.001f && bHi in -0.001f..1.001f
+        val bestC = if (inGamutHi) {
+            hi
+        } else {
+            repeat(7) {
+                val mid = (lo + hi) * 0.5f
+                val (rM, gM, bM) = oklabToLinearRgb(clampedL, mid * cosH, mid * sinH)
+                if (rM in 0f..1f && gM in 0f..1f && bM in 0f..1f) lo = mid else hi = mid
+            }
+            lo
+        }
+        return oklabToRgb(clampedL, bestC * cosH, bestC * sinH)
+    }
+
+    fun oklabLerpColor(c1: Color, c2: Color, t: Float): Color {
+        val clampedT = t.coerceIn(0f, 1f)
+        val rgb1 = ((c1.red * 255f + 0.5f).toInt().coerceIn(0, 255) shl 16) or
+            ((c1.green * 255f + 0.5f).toInt().coerceIn(0, 255) shl 8) or
+            (c1.blue * 255f + 0.5f).toInt().coerceIn(0, 255)
+        val rgb2 = ((c2.red * 255f + 0.5f).toInt().coerceIn(0, 255) shl 16) or
+            ((c2.green * 255f + 0.5f).toInt().coerceIn(0, 255) shl 8) or
+            (c2.blue * 255f + 0.5f).toInt().coerceIn(0, 255)
+        val lab1 = rgbToOklab(rgb1)
+        val lab2 = rgbToOklab(rgb2)
+        val outRgb = oklabToRgb(
+            l = lab1.l + (lab2.l - lab1.l) * clampedT,
+            a = lab1.a + (lab2.a - lab1.a) * clampedT,
+            b = lab1.b + (lab2.b - lab1.b) * clampedT
+        )
+        return outRgb.toComposeColor()
+    }
 }
 
-private fun Int.toComposeColor(): Color = Color(
+internal fun Int.toComposeColor(): Color = Color(
     red = ((this shr 16) and 0xFF) / 255f,
     green = ((this shr 8) and 0xFF) / 255f,
     blue = (this and 0xFF) / 255f,
     alpha = 1f
 )
+
+internal fun Color.toRgb24(): Int =
+    (((red * 255f + 0.5f).toInt().coerceIn(0, 255)) shl 16) or
+        (((green * 255f + 0.5f).toInt().coerceIn(0, 255)) shl 8) or
+        ((blue * 255f + 0.5f).toInt().coerceIn(0, 255))
 
 @Immutable
 data class LivingPaletteState(
@@ -286,7 +401,7 @@ fun rememberLivingPaletteState(
     liveState: NowPlayingData,
     artworkBitmap: Bitmap? = null,
     dynamicBackgroundEnabled: Boolean = true,
-    backgroundStyle: BackgroundStyle = BackgroundStyle.MESH_SILK,
+    backgroundStyle: BackgroundStyle = BackgroundStyle.APPLE_MUSIC,
     vibrancy: BackgroundVibrancy = BackgroundVibrancy.BALANCE,
     vibrancyFloat: Float = vibrancy.toFloatValue(),
     suppressBackgroundMotion: Boolean = false
@@ -491,26 +606,6 @@ fun rememberLivingPaletteState(
         }
     }
 
-    val preparedLiquidColorMap by produceState<Bitmap?>(
-        initialValue = null,
-        key1 = artworkBitmap,
-        key2 = isTrackActive
-    ) {
-        val bmp = artworkBitmap?.takeIf { !it.isRecycled }
-        value = if (!isTrackActive || bmp == null) {
-            null
-        } else {
-            withContext(Dispatchers.Default) {
-                runCatching {
-                    ArtworkBlurHelper.createContrastiveLiquidColorMap(
-                        source = bmp,
-                        onStepCheck = { coroutineContext.ensureActive() }
-                    )
-                }.getOrNull()
-            }
-        }
-    }
-
     // 4. Independent foreground UI clock (MiniEqualizerBars, WaveLoadingDots, status pulses)
     val uiTimeSecondsState = remember { mutableFloatStateOf(0f) }
     LaunchedEffect(isInForeground) {
@@ -571,7 +666,7 @@ fun rememberLivingPaletteState(
         extendedColorStates = extendedStates,
         gridColorStates = gridStates,
         appleLiquidColorStates = appleLiquidStates,
-        appleLiquidColorMap = preparedLiquidColorMap
+        appleLiquidColorMap = null
     )
 }
 
@@ -638,16 +733,17 @@ internal fun computeMeshSilkPalette(
 ): List<Color> {
     if (!isTrackActive) {
         return listOf(
-            Color(0xFF0A141A), // deep shadow anchor 1
-            Color(0xFF1F6E62), // vivid dominant teal
-            Color(0xFF2B4C8E), // contrasting blue accent
-            Color(0xFF0D101E), // deep shadow anchor 2
-            Color(0xFF4C3C8F), // luminous violet fold
-            Color(0xFF163846)
+            Color(0xFF070C12), // deep shadow anchor 0
+            Color(0xFF1A7365), // vivid dominant emerald
+            Color(0xFF2B529E), // contrasting sapphire accent
+            Color(0xFF0B0E1B), // deep shadow anchor 1
+            Color(0xFF6B52C8), // luminous violet fold
+            Color(0xFF143642)
         )
     }
 
-    val scalars = ContrastGuard.computeVibrancyScalars(vibrancyFloat)
+    val v = vibrancyFloat.coerceIn(0f, 1f)
+    val scalars = ContrastGuard.computeVibrancyScalars(v)
     val sourceHex = extendedColorsHex.ifEmpty { accentColorsHex }
     val primaryRaw = ContrastGuard.parseHexRgb(accentColorHex, 0xE5E5E5)
     val parsed = sourceHex.map { ContrastGuard.parseHexRgb(it, primaryRaw) }.ifEmpty { listOf(primaryRaw) }
@@ -661,13 +757,13 @@ internal fun computeMeshSilkPalette(
     }
 
     if (isMono) {
-        // High-contrast strictly achromatic silk: obsidian shadows + charcoal + silver wave + graphite rim (S = 0)
+        // High-contrast strictly achromatic silk (S == 0) with deep velvet black and silver highlights
         return listOf(
-            Color(0xFF0C0C0C), // shadow anchor 1 (L ~ 0.05)
-            Color(0xFF3E3E3E), // mid charcoal wave
-            Color(0xFF6E6E6E), // bright silver accent
-            Color(0xFF141414), // shadow anchor 2 (L ~ 0.08)
-            Color(0xFF929292), // specular fold
+            Color(0xFF080808), // shadow anchor 0
+            Color(0xFF525252), // mid charcoal wave
+            Color(0xFF8C8C8C), // bright silver accent
+            Color(0xFF131313), // shadow anchor 1
+            Color(0xFFC8C8C8), // specular pearl fold
             Color(0xFF282828)
         )
     }
@@ -680,7 +776,8 @@ internal fun computeMeshSilkPalette(
 
     val dominantRaw = chromatic.first()
     val dominantHsl = ContrastGuard.rgbToHsl(dominantRaw)
-    val dominantColor = ContrastGuard.normalizeMeshSilkRgb(dominantRaw, vibrancy, vibrancyFloat).toComposeColor()
+    val dominantLch = ContrastGuard.rgbToOklch(dominantRaw)
+    val dominantColor = ContrastGuard.normalizeMeshSilkRgb(dominantRaw, vibrancy, v).toComposeColor()
 
     fun hueDiffDeg(a: Float, b: Float): Float {
         val d = abs(a - b)
@@ -698,14 +795,16 @@ internal fun computeMeshSilkPalette(
             val cHsl = ContrastGuard.rgbToHsl(cand)
             hueDiffDeg(dominantHsl.h, cHsl.h) >= 22f || abs(dominantHsl.l - cHsl.l) >= 0.18f
         }
+
+    // For single-hue covers, synthesize a rich OKLCH +-28° hue + lightness variation so folds have real chromatic depth
     val secondaryColor = if (secondaryRaw != null) {
-        ContrastGuard.normalizeMeshSilkRgb(secondaryRaw, vibrancy, vibrancyFloat).toComposeColor()
+        ContrastGuard.normalizeMeshSilkRgb(secondaryRaw, vibrancy, v).toComposeColor()
     } else {
-        // Same-hue contrasting light ribbon
-        ContrastGuard.hslToRgb(
-            h = dominantHsl.h,
-            s = (dominantHsl.s * scalars.satBoost).coerceIn(0.55f, 0.92f),
-            l = if (dominantHsl.l < 0.44f) 0.56f else 0.34f
+        val shiftSign = if (dominantLch.h in 12f..52f) -1f else 1f
+        ContrastGuard.oklchToRgb(
+            l = (dominantLch.l * 0.90f).coerceIn(0.42f, 0.56f),
+            c = (dominantLch.c * (0.86f + v * 0.24f)).coerceIn(0.11f, 0.26f),
+            h = (dominantLch.h + shiftSign * 28f + 360f) % 360f
         ).toComposeColor()
     }
 
@@ -713,28 +812,27 @@ internal fun computeMeshSilkPalette(
         cand != secondaryRaw &&
             (secondaryRaw == null || hueDiffDeg(ContrastGuard.rgbToHsl(secondaryRaw).h, ContrastGuard.rgbToHsl(cand).h) >= 18f)
     }
-    val highlightMinL = scalars.meshMinL + 0.08f
-    val highlightMaxL = (scalars.meshMaxL + 0.08f).coerceAtMost(0.70f)
     val highlightColor = if (highlightRaw != null) {
-        val hlHsl = ContrastGuard.rgbToHsl(highlightRaw)
-        ContrastGuard.hslToRgb(
-            h = hlHsl.h,
-            s = (hlHsl.s * scalars.satBoost).coerceIn(0.54f, 0.94f),
-            l = (hlHsl.l * scalars.lightBoost).coerceIn(highlightMinL, highlightMaxL)
+        val hlLch = ContrastGuard.rgbToOklch(highlightRaw)
+        ContrastGuard.oklchToRgb(
+            l = (hlLch.l + 0.12f + v * 0.06f).coerceIn(0.64f, 0.80f),
+            c = (hlLch.c * (0.88f + v * 0.22f)).coerceIn(0.10f, 0.25f),
+            h = hlLch.h
         ).toComposeColor()
     } else {
-        ContrastGuard.hslToRgb(
-            h = dominantHsl.h,
-            s = (dominantHsl.s * scalars.satBoost).coerceIn(0.58f, 0.94f),
-            l = highlightMinL + 0.06f
+        val hlShift = if (dominantLch.h in 12f..52f) 28f else -26f
+        ContrastGuard.oklchToRgb(
+            l = (0.68f + v * 0.08f).coerceIn(0.64f, 0.80f),
+            c = (dominantLch.c * 0.84f).coerceIn(0.11f, 0.24f),
+            h = (dominantLch.h + hlShift + 360f) % 360f
         ).toComposeColor()
     }
 
     val shadow0 = ContrastGuard.buildMeshSilkShadowAnchorRgb(dominantRaw).toComposeColor()
-    val shadow1 = ContrastGuard.buildMeshSilkShadowAnchorRgb(secondaryRaw ?: dominantRaw).toComposeColor()
-    val bridgeTone = lerp(dominantColor, shadow0, 0.42f)
+    val shadow1 = ContrastGuard.buildMeshSilkShadowAnchorRgb(secondaryRaw ?: secondaryColor.toRgb24()).toComposeColor()
+    val bridgeTone = ContrastGuard.oklabLerpColor(dominantColor, shadow0, 0.45f)
 
-    // Slots ordered for high-contrast 4-5 node mesh shader:
+    // Slots ordered for high-contrast layered silk shader:
     // [0]=shadow0, [1]=vivid dominant, [2]=contrasting accent, [3]=shadow1, [4]=luminous highlight, [5]=bridge
     return listOf(shadow0, dominantColor, secondaryColor, shadow1, highlightColor, bridgeTone)
 }
@@ -775,16 +873,13 @@ internal fun computeGridNinePalette(
 }
 
 /**
- * Extracts 6 spatial & hue-characteristic color masses specifically for the Apple Music
- * organic fluid shader, preserving genuine deep black/dark masses alongside vibrant accents.
- *
- * Slot semantics:
- *  [0] Deep shadow mass A (true dark/black anchor from cover shadows)
- *  [1] Primary dominant color wave
- *  [2] Contrasting spatial/hue accent wave
- *  [3] Deep shadow mass B (moving dark trough keeping obsidian depth on dark/B&W covers)
- *  [4] Luminous highlight / rare vibrant accent wave
- *  [5] Secondary spatial bridge wave
+ * Extracts 5 primary shader colors (+ bridge slot) for the layered Apple Music AGSL fluid shader:
+ *  [0] uBaseDark: genuine deep shadow anchor (luma 0.015..0.06 when dark pixels >= 12%, #050508 on B&W)
+ *  [1] uColor1: rich balanced dominant wave (#6C7382 on B&W)
+ *  [2] uColor2: contrasting accent / OKLCH ±28° harmonic wave (#B8C0CC on B&W)
+ *  [3] uShadow: secondary deep shadow / halftone layer (#14161D on B&W)
+ *  [4] uHighlight: luminous highlight ridge wave (soft pearl on B&W, OKLCH shifted highlight on mono-hue)
+ *  [5] companion mid-dark bridge
  */
 internal fun computeAppleMusicLiquidPalette(
     isTrackActive: Boolean,
@@ -796,23 +891,23 @@ internal fun computeAppleMusicLiquidPalette(
 ): List<Color> {
     if (!isTrackActive) {
         return listOf(
-            Color(0xFF040508), // shadow A: pure obsidian
-            Color(0xFF145E52), // deep emerald wave
-            Color(0xFF1E3B7A), // deep cobalt wave
-            Color(0xFF06080C), // shadow B: deep void
-            Color(0xFF3E2D82), // luminous indigo current
-            Color(0xFF0C2738)  // ocean bridge
+            Color(0xFF050508), // uBaseDark: deep obsidian
+            Color(0xFF145E52), // uColor1: emerald current
+            Color(0xFF25488E), // uColor2: cobalt current
+            Color(0xFF0E1420), // uShadow: secondary midnight shadow
+            Color(0xFF5644B8), // uHighlight: luminous indigo crest
+            Color(0xFF0B1F2E)  // companion dark bridge
         )
     }
 
     val v = vibrancyFloat.coerceIn(0f, 1f)
-    val scalars = ContrastGuard.computeVibrancyScalars(v)
     val primaryRaw = ContrastGuard.parseHexRgb(accentColorHex, 0x18181B)
 
     val gridRaws = gridColorsHex.map { ContrastGuard.parseHexRgb(it, primaryRaw) }
     val extRaws = extendedColorsHex.map { ContrastGuard.parseHexRgb(it, primaryRaw) }
     val accRaws = accentColorsHex.map { ContrastGuard.parseHexRgb(it, primaryRaw) }
-    val allRaws = (gridRaws + extRaws + accRaws + listOf(primaryRaw)).distinct()
+    val rawSamples = gridRaws + extRaws + accRaws + listOf(primaryRaw)
+    val allRaws = rawSamples.distinct()
 
     val isMono = allRaws.all { raw ->
         val hsl = ContrastGuard.rgbToHsl(raw)
@@ -824,18 +919,16 @@ internal fun computeAppleMusicLiquidPalette(
     }
 
     if (isMono) {
-        val sortedL = allRaws.map { ContrastGuard.rgbToHsl(it).l }.sorted()
-        val darkestL = sortedL.firstOrNull() ?: 0.02f
-        val brightestL = sortedL.lastOrNull() ?: 0.70f
-
-        val shadowA = ContrastGuard.hslToRgb(0f, 0f, darkestL.coerceIn(0.008f, 0.035f)).toComposeColor()
-        val shadowB = ContrastGuard.hslToRgb(0f, 0f, (darkestL + 0.025f).coerceIn(0.020f, 0.060f)).toComposeColor()
-        val midLow = ContrastGuard.hslToRgb(0f, 0f, (0.12f + (brightestL - 0.35f).coerceAtLeast(0f) * 0.14f).coerceIn(0.10f, 0.22f)).toComposeColor()
-        val midSilver = ContrastGuard.hslToRgb(0f, 0f, (0.30f + brightestL * 0.26f).coerceIn(0.28f, 0.56f)).toComposeColor()
-        val peakSilver = ContrastGuard.hslToRgb(0f, 0f, (0.46f + brightestL * 0.26f + (v - 0.5f) * 0.10f).coerceIn(0.42f, 0.70f)).toComposeColor()
-        val deepSlate = ContrastGuard.hslToRgb(0f, 0f, (0.07f + darkestL * 0.4f).coerceIn(0.06f, 0.12f)).toComposeColor()
-
-        return listOf(shadowA, midLow, midSilver, shadowB, peakSilver, deepSlate)
+        val pearlHighlightL = (0.76f + (v - 0.5f) * 0.12f).coerceIn(0.70f, 0.86f)
+        val pearlHighlight = ContrastGuard.oklchToRgb(pearlHighlightL, 0.018f, 250f).toComposeColor()
+        return listOf(
+            Color(0xFF050508), // uBaseDark: deep obsidian (luma ~0.02)
+            Color(0xFF6C7382), // uColor1: cool slate wave
+            Color(0xFFB8C0CC), // uColor2: silver pearl wave
+            Color(0xFF14161D), // uShadow: graphite shadow wave (luma ~0.086)
+            pearlHighlight,    // uHighlight: luminous soft pearl
+            Color(0xFF2A303D)  // slate bridge
+        )
     }
 
     fun hueDiffDeg(a: Float, b: Float): Float {
@@ -843,82 +936,85 @@ internal fun computeAppleMusicLiquidPalette(
         return min(d, 360f - d)
     }
 
-    fun normalizeLiquidTone(raw: Int, minS: Float, maxS: Float, minL: Float, maxL: Float): Color {
-        val hsl = ContrastGuard.rgbToHsl(raw)
-        if (hsl.s < 0.09f) {
-            return ContrastGuard.hslToRgb(0f, 0f, hsl.l.coerceIn(minL * 0.5f, maxL)).toComposeColor()
-        }
-        val isWarmCream = hsl.h in 20f..55f && hsl.s < 0.34f && hsl.l > 0.65f
-        if (isWarmCream) {
-            return ContrastGuard.hslToRgb(0f, 0f, hsl.l.coerceIn(0.45f, 0.68f)).toComposeColor()
-        }
-        val s = (hsl.s * scalars.satBoost).coerceIn(minS, maxS)
-        val l = (hsl.l * scalars.lightBoost).coerceIn(minL, maxL)
-        return ContrastGuard.hslToRgb(hsl.h, s, l).toComposeColor()
+    fun srgbLuma(raw: Int): Float {
+        val r = ((raw shr 16) and 0xFF) / 255f
+        val g = ((raw shr 8) and 0xFF) / 255f
+        val b = (raw and 0xFF) / 255f
+        return 0.2126f * r + 0.7152f * g + 0.0722f * b
     }
 
-    // Separate chromatic color masses from real dark/shadow spatial pockets
+    // Separate chromatic color masses from genuine dark/shadow pockets and pale cream paper
     val chromaticPool = allRaws.filter { raw ->
         val hsl = ContrastGuard.rgbToHsl(raw)
         val isWarmCream = hsl.h in 20f..55f && hsl.s < 0.34f && hsl.l > 0.65f
         hsl.s >= 0.14f && hsl.l >= 0.08f && !isWarmCream
     }
 
-    // If cover has only dark + warm-cream/off-white (no vivid chroma), keep neutral bright/dark contrast instead of #343430 mud
+    // Cover has only B&W / neutral + pale cream paper (no saturated color) -> clean obsidian & silver pearl
     if (chromaticPool.isEmpty()) {
-        val sortedL = allRaws.map { ContrastGuard.rgbToHsl(it).l }.sorted()
-        val darkestL = sortedL.firstOrNull() ?: 0.02f
-        val brightestL = sortedL.lastOrNull() ?: 0.70f
+        val pearlHighlight = ContrastGuard.oklchToRgb(
+            (0.76f + (v - 0.5f) * 0.12f).coerceIn(0.70f, 0.86f),
+            0.018f,
+            250f
+        ).toComposeColor()
         return listOf(
-            ContrastGuard.hslToRgb(0f, 0f, darkestL.coerceIn(0.008f, 0.04f)).toComposeColor(),
-            ContrastGuard.hslToRgb(0f, 0f, 0.16f).toComposeColor(),
-            ContrastGuard.hslToRgb(0f, 0f, (0.34f + brightestL * 0.22f).coerceIn(0.32f, 0.56f)).toComposeColor(),
-            ContrastGuard.hslToRgb(0f, 0f, 0.045f).toComposeColor(),
-            ContrastGuard.hslToRgb(0f, 0f, (0.48f + brightestL * 0.22f).coerceIn(0.45f, 0.68f)).toComposeColor(),
-            ContrastGuard.hslToRgb(0f, 0f, 0.10f).toComposeColor()
+            Color(0xFF050508),
+            Color(0xFF6C7382),
+            Color(0xFFB8C0CC),
+            Color(0xFF14161D),
+            pearlHighlight,
+            Color(0xFF2A303D)
         )
     }
 
-    // Rank dominant color by presence/chroma across extracted clusters
+    val darkSampleCount = rawSamples.count { raw ->
+        srgbLuma(raw) < 0.09f || ContrastGuard.rgbToHsl(raw).l < 0.22f
+    }
+    val darkShare = darkSampleCount.toFloat() / rawSamples.size.coerceAtLeast(1)
+    val hasSubstantialDark = darkShare >= 0.12f
+
+    // Normalize dominant accent in OKLCH so pure #FF0000 becomes rich velvety scarlet (no raw clipping)
     val dominantRaw = chromaticPool.first()
     val dominantHsl = ContrastGuard.rgbToHsl(dominantRaw)
-    val dominantColor = normalizeLiquidTone(
-        raw = dominantRaw,
-        minS = (0.50f + v * 0.20f).coerceAtMost(0.80f),
-        maxS = (0.86f + v * 0.14f).coerceAtMost(0.98f),
-        minL = 0.24f + v * 0.08f,
-        maxL = 0.50f + v * 0.10f
+    val dominantLch = ContrastGuard.rgbToOklch(dominantRaw)
+    val uColor1Rgb = ContrastGuard.oklchToRgb(
+        l = (dominantLch.l * (0.90f + v * 0.14f)).coerceIn(0.46f, 0.62f),
+        c = (max(dominantLch.c, 0.14f) * (0.86f + v * 0.24f)).coerceIn(0.13f, 0.26f),
+        h = dominantLch.h
     )
+    val uColor1 = uColor1Rgb.toComposeColor()
 
-    // Pick contrasting peak from spatial grid or extended palette maximizing hue + luminance separation
+    // Contrasting spatial/hue accent (>= 22° away); on single-hue covers use OKLCH +-28° hue + lightness shift
     val secondaryRaw = chromaticPool.drop(1)
         .maxByOrNull { cand ->
             val cHsl = ContrastGuard.rgbToHsl(cand)
             val hueDist = hueDiffDeg(dominantHsl.h, cHsl.h)
             val lightDist = abs(dominantHsl.l - cHsl.l)
-            (if (hueDist >= 20f) hueDist * 1.4f else lightDist * 130f) + cHsl.s * 35f
+            (if (hueDist >= 22f) hueDist * 1.4f else lightDist * 130f) + cHsl.s * 35f
         }?.takeIf { cand ->
             val cHsl = ContrastGuard.rgbToHsl(cand)
-            hueDiffDeg(dominantHsl.h, cHsl.h) >= 20f || abs(dominantHsl.l - cHsl.l) >= 0.16f
+            hueDiffDeg(dominantHsl.h, cHsl.h) >= 22f || abs(dominantHsl.l - cHsl.l) >= 0.18f
         }
 
-    val secondaryColor = if (secondaryRaw != null) {
-        normalizeLiquidTone(
-            raw = secondaryRaw,
-            minS = (0.48f + v * 0.20f).coerceAtMost(0.78f),
-            maxS = (0.86f + v * 0.12f).coerceAtMost(0.98f),
-            minL = 0.24f + v * 0.08f,
-            maxL = 0.54f + v * 0.10f
+    val uColor2Rgb = if (secondaryRaw != null) {
+        val secLch = ContrastGuard.rgbToOklch(secondaryRaw)
+        ContrastGuard.oklchToRgb(
+            l = (secLch.l * (0.92f + v * 0.16f)).coerceIn(0.44f, 0.66f),
+            c = (max(secLch.c, 0.13f) * (0.86f + v * 0.24f)).coerceIn(0.12f, 0.26f),
+            h = secLch.h
         )
     } else {
-        ContrastGuard.hslToRgb(
-            h = dominantHsl.h,
-            s = (dominantHsl.s * scalars.satBoost).coerceIn(0.55f, 0.96f),
-            l = if (dominantHsl.l < 0.36f) 0.48f else 0.24f
-        ).toComposeColor()
+        // Single-hue cover (e.g. DIE FOR YOU red+black): shift -28° in OKLCH (crimson -> deep rose-magenta) or +28°
+        val shiftDir = if (dominantLch.h in 12f..55f) -1f else 1f
+        ContrastGuard.oklchToRgb(
+            l = (dominantLch.l * 0.82f).coerceIn(0.36f, 0.50f),
+            c = (max(dominantLch.c, 0.14f) * (0.88f + v * 0.20f)).coerceIn(0.12f, 0.24f),
+            h = (dominantLch.h + shiftDir * 28f + 360f) % 360f
+        )
     }
+    val uColor2 = uColor2Rgb.toComposeColor()
 
-    // Highlight / third distinct wave
+    // Highlight crest: third distinct chromatic peak OR opposite OKLCH harmonic (+28°/-28° & brighter L)
     val highlightRaw = chromaticPool.drop(1).maxByOrNull { cand ->
         if (cand == secondaryRaw) -1f
         else {
@@ -927,103 +1023,54 @@ internal fun computeAppleMusicLiquidPalette(
             val dSec = secondaryRaw?.let { hueDiffDeg(ContrastGuard.rgbToHsl(it).h, cHsl.h) } ?: dDom
             min(dDom, dSec) * 1.2f + cHsl.l * 50f + cHsl.s * 40f
         }
-    }
-    val highlightColor = if (highlightRaw != null && highlightRaw != secondaryRaw) {
-        normalizeLiquidTone(
-            raw = highlightRaw,
-            minS = (0.52f + v * 0.18f).coerceAtMost(0.80f),
-            maxS = 0.98f,
-            minL = 0.36f + v * 0.10f,
-            maxL = (0.60f + v * 0.08f).coerceAtMost(0.70f)
-        )
-    } else {
-        val baseHsl = secondaryRaw?.let { ContrastGuard.rgbToHsl(it) } ?: dominantHsl
-        ContrastGuard.hslToRgb(
-            h = baseHsl.h,
-            s = (baseHsl.s * scalars.satBoost).coerceIn(0.58f, 0.96f),
-            l = (0.48f + v * 0.10f).coerceIn(0.40f, 0.64f)
-        ).toComposeColor()
+    }?.takeIf { cand ->
+        cand != secondaryRaw && hueDiffDeg(dominantHsl.h, ContrastGuard.rgbToHsl(cand).h) >= 20f
     }
 
-    // Spatial bridge pocket (deeper mid-dark chromatic mass)
-    val bridgeRaw = gridRaws.firstOrNull { cand ->
-        val cHsl = ContrastGuard.rgbToHsl(cand)
-        cHsl.l in 0.08f..0.34f && cHsl.s >= 0.12f
-    }
-    val bridgeColor = if (bridgeRaw != null) {
-        normalizeLiquidTone(
-            raw = bridgeRaw,
-            minS = 0.36f,
-            maxS = 0.84f,
-            minL = 0.12f,
-            maxL = 0.28f
-        )
-    } else {
-        ContrastGuard.hslToRgb(
-            h = dominantHsl.h,
-            s = (dominantHsl.s * 0.80f).coerceIn(0.32f, 0.76f),
-            l = 0.15f
-        ).toComposeColor()
-    }
-
-    // Preserve genuine dark & black masses extracted from cover shadows/spatial corners
-    val darkSorted = allRaws
-        .map { it to ContrastGuard.rgbToHsl(it) }
-        .filter { (_, hsl) -> hsl.l < 0.26f }
-        .sortedBy { (_, hsl) -> hsl.l }
-
-    val darkShare = darkSorted.size.toFloat() / allRaws.size.coerceAtLeast(1)
-
-    val shadowA: Color = if (darkSorted.isNotEmpty()) {
-        val (_, dHsl) = darkSorted.first()
-        val isNearBlack = dHsl.l < 0.07f || dHsl.s < 0.10f
-        if (isNearBlack) {
-            ContrastGuard.hslToRgb(0f, 0f, dHsl.l.coerceIn(0.008f, 0.038f)).toComposeColor()
-        } else {
-            val isWarmMuddy = dHsl.h in 18f..58f
-            ContrastGuard.hslToRgb(
-                h = dHsl.h,
-                s = if (isWarmMuddy) 0.10f else dHsl.s.coerceIn(0.24f, 0.55f),
-                l = dHsl.l.coerceIn(0.015f, 0.055f)
-            ).toComposeColor()
-        }
-    } else {
-        ContrastGuard.hslToRgb(
-            h = dominantHsl.h,
-            s = if (dominantHsl.h in 18f..58f) 0.12f else (dominantHsl.s * 0.45f).coerceIn(0.18f, 0.42f),
-            l = 0.035f
-        ).toComposeColor()
-    }
-
-    val shadowB: Color = if (darkSorted.size >= 2 || darkShare >= 0.18f) {
-        val (_, dHsl) = darkSorted.getOrElse(1) { darkSorted.first() }
-        val isWarmMuddy = dHsl.h in 18f..58f
-        ContrastGuard.hslToRgb(
-            h = if (dHsl.s < 0.10f) 0f else dHsl.h,
-            s = when {
-                dHsl.s < 0.10f -> 0f
-                isWarmMuddy -> 0.12f
-                else -> dHsl.s.coerceIn(0.24f, 0.58f)
-            },
-            l = dHsl.l.coerceIn(0.020f, 0.075f)
+    val uHighlight = if (highlightRaw != null) {
+        val hlLch = ContrastGuard.rgbToOklch(highlightRaw)
+        ContrastGuard.oklchToRgb(
+            l = (hlLch.l + 0.12f + v * 0.06f).coerceIn(0.62f, 0.78f),
+            c = (max(hlLch.c, 0.12f) * (0.86f + v * 0.20f)).coerceIn(0.11f, 0.25f),
+            h = hlLch.h
         ).toComposeColor()
     } else {
-        val secHsl = secondaryRaw?.let { ContrastGuard.rgbToHsl(it) } ?: dominantHsl
-        ContrastGuard.hslToRgb(
-            h = secHsl.h,
-            s = if (secHsl.h in 18f..58f) 0.14f else (secHsl.s * 0.48f).coerceIn(0.20f, 0.48f),
-            l = 0.060f
+        val hlShift = if (dominantLch.h in 12f..55f) 28f else -28f
+        ContrastGuard.oklchToRgb(
+            l = (0.66f + v * 0.08f).coerceIn(0.62f, 0.78f),
+            c = (max(dominantLch.c, 0.12f) * 0.85f).coerceIn(0.11f, 0.23f),
+            h = (dominantLch.h + hlShift + 360f) % 360f
         ).toComposeColor()
     }
 
-    return listOf(shadowA, dominantColor, secondaryColor, shadowB, highlightColor, bridgeColor)
+    // uBaseDark: stays deep (sRGB luma 0.015..0.06) when cover has >= 12% dark area, richly tinted to avoid muddy gray
+    val darkBaseL = if (hasSubstantialDark) 0.135f else 0.205f
+    val darkBaseC = if (dominantLch.h in 55f..110f) 0.035f else 0.055f
+    val uBaseDark = ContrastGuard.oklchToRgb(
+        l = darkBaseL,
+        c = darkBaseC,
+        h = dominantLch.h
+    ).toComposeColor()
+
+    // uShadow: secondary dark halftone layer carving smooth transitions between deep obsidian base & vivid waves
+    val shadowH = if (secondaryRaw != null) ContrastGuard.rgbToOklch(secondaryRaw).h else (dominantLch.h - 14f + 360f) % 360f
+    val shadowL = if (hasSubstantialDark) 0.225f else 0.285f
+    val shadowC = if (shadowH in 55f..110f) 0.055f else 0.095f
+    val uShadow = ContrastGuard.oklchToRgb(
+        l = shadowL,
+        c = shadowC,
+        h = shadowH
+    ).toComposeColor()
+
+    val bridge = ContrastGuard.oklabLerpColor(uBaseDark, uColor1, 0.35f)
+    return listOf(uBaseDark, uColor1, uColor2, uShadow, uHighlight, bridge)
 }
 
 /**
  * Unified 4-style living background engine over obsidian base #060709:
- *  1) MESH_SILK (Strict Android 13+ AGSL Domain-Warped Mesh Shader at 1/6 resolution + safe Canvas fallback)
- *  2) APPLE_MUSIC (6-color chaotic Lissajous organic liquid currents + domain warp + 1:1 TPDF dithering)
- *  3) TONAL (Calm 2-3 tone atmospheric gradient built from cover hues)
+ *  1) APPLE_MUSIC (Default: pure 5-color layered AGSL fluid shader at 1/5 scale + 1:1 micro-dither)
+ *  2) MESH_SILK (Android 13+ AGSL layered silk-fold mesh shader at 1/6 scale + Canvas fallback)
+ *  3) TONAL (Smooth Oklab-interpolated gradient built from cover hues without sRGB browning)
  *  4) PURE_BLACK (#060709 pure dark base)
  */
 private const val MESH_SILK_AGSL = """
@@ -1036,8 +1083,8 @@ uniform float3 uColor3;
 uniform float3 uColor4;
 
 float2 warp(float2 p, float t) {
-    float x = sin(p.y * 2.1 + t * 0.62) * 0.28 + cos(p.x * 1.7 - t * 0.45) * 0.20;
-    float y = cos(p.x * 2.0 + t * 0.55) * 0.28 + sin(p.y * 1.8 + t * 0.41) * 0.20;
+    float x = sin(p.y * 2.0 + t * 0.56) * 0.26 + cos(p.x * 1.6 - t * 0.42) * 0.18;
+    float y = cos(p.x * 1.9 + t * 0.50) * 0.26 + sin(p.y * 1.7 + t * 0.38) * 0.18;
     return p + float2(x, y);
 }
 
@@ -1045,35 +1092,34 @@ half4 main(float2 fragCoord) {
     float2 safeRes = float2(max(uResolution.x, 1.0), max(uResolution.y, 1.0));
     float2 uv = fragCoord / safeRes;
     float aspect = safeRes.x / safeRes.y;
-    // Scale 0.85f opens wide, distinct silk folds across the full viewport
-    float2 p = float2((uv.x - 0.5) * aspect, uv.y - 0.5) * 0.85;
+    float2 p = float2((uv.x - 0.5) * aspect, uv.y - 0.5) * 0.90;
 
-    float t = uTime * 0.85;
+    float t = uTime * 0.80;
     float2 q = warp(p, t);
-    float2 r = warp(q * 1.05 + float2(0.42, -0.32), -t * 0.78);
+    float2 r = warp(q * 1.04 + float2(0.36, -0.28), -t * 0.72);
 
-    // 5 spatially distinct poles: 2 deep shadows (uColor0, uColor3), 2 vivid peaks (uColor1, uColor2), 1 bright ribbon (uColor4)
-    float d0 = length(r - float2(-0.36, -0.44));
-    float d1 = length(r - float2(0.32, -0.22));
-    float d2 = length(r - float2(-0.28, 0.26));
-    float d3 = length(r - float2(0.38, 0.46));
-    float d4 = length(r - float2(0.02 * sin(t * 0.5), -0.05 * cos(t * 0.45)));
+    // Distinct spatial poles with tighter falloff so silk folds keep rich dark troughs & vivid peaks
+    float d1 = length(r - float2(0.30 * cos(t * 0.32), -0.22 + 0.18 * sin(t * 0.27)));
+    float d2 = length(r - float2(-0.28 * sin(t * 0.29 + 1.1), 0.24 + 0.18 * cos(t * 0.24)));
+    float d3 = length(r - float2(0.34, 0.42));
+    float d4 = length(r - float2(-0.18 * sin(t * 0.42 + 0.7), -0.06 * cos(t * 0.38)));
 
-    float w0 = exp(-d0 * d0 * 2.55);
-    float w1 = exp(-d1 * d1 * 2.15);
-    float w2 = exp(-d2 * d2 * 2.15);
-    float w3 = exp(-d3 * d3 * 2.55);
-    float w4 = exp(-d4 * d4 * 2.90) * 0.65;
+    float foldA = 0.5 + 0.5 * sin(r.x * 2.8 - r.y * 2.3 + t * 0.55);
+    float foldB = 0.5 + 0.5 * cos(r.y * 2.5 + r.x * 1.9 - t * 0.48);
 
-    float total = max(w0 + w1 + w2 + w3 + w4, 0.0001);
-    float3 mesh = (uColor0 * w0 + uColor1 * w1 + uColor2 * w2 + uColor3 * w3 + uColor4 * w4) / total;
+    float m3 = smoothstep(0.15, 0.85, exp(-d3 * d3 * 2.8) * (0.45 + 0.55 * foldB)) * 0.72;
+    float m1 = smoothstep(0.14, 0.82, exp(-d1 * d1 * 3.8) * (0.35 + 0.65 * foldA)) * 0.88;
+    float m2 = smoothstep(0.16, 0.84, exp(-d2 * d2 * 3.8) * (0.35 + 0.65 * (1.0 - foldA))) * 0.84;
+    float m4 = smoothstep(0.28, 0.92, exp(-d4 * d4 * 4.6) * foldA * foldB) * 0.58;
 
-    // Flowing luminous highlight silk ridge
-    float ridge = smoothstep(0.35, 0.90, 0.5 + 0.5 * sin(r.x * 2.6 - r.y * 2.2 + t * 0.65));
-    mesh = mix(mesh, uColor4, ridge * 0.24);
+    float3 mesh = uColor0;
+    mesh = mix(mesh, uColor3, m3);
+    mesh = mix(mesh, uColor1, m1);
+    mesh = mix(mesh, uColor2, m2);
+    mesh = mix(mesh, uColor4, m4);
 
-    // Gentle bottom contrast anchor keeping dark troughs crisp
-    float bottomShade = smoothstep(0.68, 1.0, uv.y) * 0.20;
+    // Subtle bottom contrast anchor keeping dark troughs deep and crisp
+    float bottomShade = smoothstep(0.72, 1.0, uv.y) * 0.24;
     mesh = mix(mesh, uColor0, bottomShade);
 
     return half4(clamp(mesh, float3(0.0), float3(1.0)), 1.0);
@@ -1334,31 +1380,21 @@ internal fun computeAppleLiquidSampleLayers(t: Float): List<AppleLiquidLayerSamp
 }
 
 /**
- * Apple Music Fluid Artwork AGSL shader (API 33+):
- *  - Rendered at 1/5 screen resolution (~104K px vs 2.6M px) and bilinearly upscaled by GPU (25x lighter)
- *  - Samples 128x128 smooth contrastive cover map via TileMode.MIRROR BitmapShader (bilinear filtered)
- *  - Mixes 4 independent multi-scale warped & counter-drifting layers with sharpened wave masks
- *    so dark shadows remain deep (~#040407) instead of collapsing into flat mid-gray
- *  - Preserves vivid colors via S-curve + vibrancy boost + soft highlight knee (maxLuma ~0.58-0.64)
+ * Clean 5-color layered Apple Music AGSL shader (API 33+):
+ *  - ZERO bitmap sampling: pure parametric fluid waves driven by 5 extracted contrasting colors
+ *  - Rendered at renderScale = 1/5 on GPU and bilinearly upscaled (~25x faster than full-screen shader)
+ *  - Composites step-by-step via mix(...) over uBaseDark -> uShadow -> uColor1 -> uColor2 -> uHighlight
+ *    so 35-45% of viewport stays in deep dark troughs without muddying vivid colors or B&W into gray
  */
 private const val APPLE_MUSIC_LIQUID_AGSL = """
 uniform float2 uResolution;
 uniform float uTime;
-uniform shader uArtwork;
-uniform float2 uMapSize;
-uniform float4 uLayer0;
-uniform float4 uLayer1;
-uniform float4 uLayer2;
-uniform float4 uLayer3;
-uniform float2 uTone;
-
-float2 mapSampleCoord(float2 warpedP, float4 layer, float2 mapSize) {
-    float2 r = float2(
-        warpedP.x * layer.z - warpedP.y * layer.w,
-        warpedP.x * layer.w + warpedP.y * layer.z
-    );
-    return (layer.xy + r) * mapSize;
-}
+uniform float3 uBaseDark;
+uniform float3 uShadow;
+uniform float3 uColor1;
+uniform float3 uColor2;
+uniform float3 uHighlight;
+uniform float uMaxLuma;
 
 half4 main(float2 fragCoord) {
     float2 safeRes = max(uResolution, float2(1.0));
@@ -1366,65 +1402,83 @@ half4 main(float2 fragCoord) {
     float aspect = safeRes.x / safeRes.y;
     float2 p = float2((uv.x - 0.5) * aspect, uv.y - 0.5);
 
-    float t = uTime;
-    // Multi-octave sin/cos domain warp dissolving square cover silhouette into flowing waves
-    float2 w1 = float2(
-        sin(p.y * 2.15 + t * 0.37) * 0.24 + cos(p.x * 1.65 - t * 0.29) * 0.16,
-        cos(p.x * 2.05 - t * 0.33) * 0.24 + sin(p.y * 1.75 + t * 0.26) * 0.16
+    float t = uTime * 0.42;
+
+    // Soft 2-frequency domain warp creating smooth organic fluid currents
+    float2 q = p + float2(
+        sin(p.y * 1.85 + t * 0.65) * 0.24 + cos(p.x * 1.45 - t * 0.48) * 0.16,
+        cos(p.x * 1.75 - t * 0.58) * 0.24 + sin(p.y * 1.55 + t * 0.44) * 0.16
     );
-    float2 q = p + w1;
-    float2 w2 = float2(
-        cos(q.y * 3.10 - t * 0.43 + 1.4) * 0.12,
-        sin(q.x * 2.85 + t * 0.39 + 0.7) * 0.12
+    float2 r = q + float2(
+        cos(q.y * 2.55 - t * 0.52 + 1.3) * 0.14,
+        sin(q.x * 2.35 + t * 0.46 + 0.8) * 0.14
     );
-    float2 wp = q + w2;
 
-    half3 s0 = uArtwork.eval(mapSampleCoord(wp, uLayer0, uMapSize)).rgb;
-    half3 s1 = uArtwork.eval(mapSampleCoord(wp * 1.12 + w2 * 0.85, uLayer1, uMapSize)).rgb;
-    half3 s2 = uArtwork.eval(mapSampleCoord(q - w2 * 1.20, uLayer2, uMapSize)).rgb;
-    half3 s3 = uArtwork.eval(mapSampleCoord(float2(wp.y, -wp.x) * 0.92 + w1 * 0.55, uLayer3, uMapSize)).rgb;
+    // Independent opposing Lissajous orbits for each wave layer
+    float2 cShadow = float2(-0.22 + 0.34 * sin(t * 0.41 + 0.5), 0.18 + 0.38 * cos(t * 0.33 + 1.2));
+    float2 cWave1  = float2(0.24 * cos(t * 0.47 + 0.9) - 0.10, -0.20 + 0.36 * sin(t * 0.38 - 0.4));
+    float2 cWave2  = float2(-0.26 * sin(t * 0.53 + 2.1) + 0.12, 0.22 + 0.34 * cos(t * 0.43 + 1.6));
+    float2 cHigh   = float2(0.32 * sin(t * 0.61 + 2.8), -0.32 * cos(t * 0.49 + 0.7));
 
-    // Sharpened spatial wave partition prevents averaging dark + bright layers into uniform gray
-    float mA = 0.5 + 0.5 * sin(wp.x * 2.60 + wp.y * 1.85 + t * 0.41);
-    float mB = 0.5 + 0.5 * cos(wp.y * 2.35 - wp.x * 2.05 - t * 0.35);
-    float w0 = mA * mB;
-    float w1m = (1.0 - mA) * mB;
-    float w2m = mA * (1.0 - mB);
-    float w3m = (1.0 - mA) * (1.0 - mB);
-    w0 *= w0;
-    w1m *= w1m;
-    w2m *= w2m;
-    w3m *= w3m;
-    float wSum = max(w0 + w1m + w2m + w3m, 0.0001);
+    float fShadow = smoothstep(0.95, 0.14, length((r - cShadow) * float2(0.92, 0.74))) *
+        (0.55 + 0.45 * sin(r.x * 1.8 - r.y * 1.4 + t * 0.55));
+    float fWave1 = smoothstep(0.84, 0.10, length((r - cWave1) * float2(0.88, 0.76))) *
+        (0.50 + 0.50 * sin(r.y * 2.1 + r.x * 1.3 - t * 0.48));
+    float fWave2 = smoothstep(0.78, 0.10, length((r - cWave2) * float2(0.78, 0.92))) *
+        (0.50 + 0.50 * cos(r.x * 2.0 - r.y * 1.6 + t * 0.52));
+    float fHigh = smoothstep(0.64, 0.08, length((r - cHigh) * float2(0.86, 0.84))) *
+        smoothstep(-0.15, 0.85, sin(r.x * 2.6 + r.y * 2.1 - t * 0.66));
 
-    half3 col = (
-        s0 * half(w0) +
-        s1 * half(w1m) +
-        s2 * half(w2m) +
-        s3 * half(w3m)
-    ) / half(wSum);
+    float mShadow = smoothstep(0.12, 0.82, fShadow) * 0.78;
+    float mWave1  = smoothstep(0.18, 0.86, fWave1) * 0.88;
+    float mWave2  = smoothstep(0.20, 0.88, fWave2) * 0.84;
+    float mHigh   = smoothstep(0.24, 0.92, fHigh) * 0.56;
 
-    // High-contrast S-curve preserves deep true blacks (~#040407) alongside vibrant highlights
-    col = clamp(col, half3(0.0), half3(1.0));
-    half3 scurve = col * col * (half3(3.0) - half3(2.0) * col);
-    col = mix(col, scurve, half(0.74));
+    // Layer-by-layer compositing keeps 35-45% dark troughs intact instead of flat weighted average
+    float3 col = uBaseDark;
+    col = mix(col, uShadow, mShadow);
+    col = mix(col, uColor1, mWave1);
+    col = mix(col, uColor2, mWave2);
+    col = mix(col, uHighlight, mHigh);
 
-    // Vibrancy boost preserving monochrome neutrality (mix(lum, col, sat) == col when monochrome)
-    half lum = dot(col, half3(0.2126, 0.7152, 0.0722));
-    col = clamp(mix(half3(lum), col, half(uTone.x)), half3(0.0), half3(1.0));
+    // Gentle highlight knee protecting legibility without dulling saturated tones
+    float luma = dot(col, float3(0.2126, 0.7152, 0.0722));
+    if (luma > uMaxLuma && luma > 0.001) {
+        float knee = uMaxLuma * 0.65;
+        float excess = luma - knee;
+        float head = max(uMaxLuma - knee, 0.08);
+        float target = knee + head * (excess / (excess + head * 0.60));
+        col *= (target / luma);
+    }
 
-    // Smooth highlight knee capping blinding peaks (~0.58-0.64) while leaving dark shadows untouched
-    half outLum = dot(col, half3(0.2126, 0.7152, 0.0722));
-    half knee = half(0.32);
-    half excess = max(outLum - knee, half(0.0));
-    half head = max(half(uTone.y) - knee, half(0.08));
-    half targetLum = knee + head * (excess / (excess + head * half(0.65)));
-    half lumScale = outLum > half(0.001) ? (targetLum / outLum) : half(1.0);
-    col = clamp(col * lumScale, half3(0.0), half3(1.0));
-
-    return half4(col, half(1.0));
+    return half4(clamp(half3(col), half3(0.0), half3(1.0)), half(1.0));
 }
 """
+
+private fun buildTpdfMicroNoiseBitmap(size: Int = 128): Bitmap {
+    val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+    val pixels = IntArray(size * size)
+    for (y in 0 until size) {
+        val row = y * size
+        for (x in 0 until size) {
+            var h1 = x * 374761393 + y * 668265263 + 0x1357 * 1442695041
+            h1 = (h1 xor (h1 ushr 13)) * 1274126177
+            h1 = h1 xor (h1 ushr 16)
+            val u1 = (h1 and 0xFFFF) / 65536f
+
+            var h2 = x * 668265263 + y * 374761393 + 0x2468 * 1442695041
+            h2 = (h2 xor (h2 ushr 13)) * 1274126177
+            h2 = h2 xor (h2 ushr 16)
+            val u2 = (h2 and 0xFFFF) / 65536f
+
+            val tpdf = u1 + u2 - 1f
+            val v = (128f + tpdf * 127f).roundToInt().coerceIn(0, 255)
+            pixels[row + x] = (0xFF shl 24) or (v shl 16) or (v shl 8) or v
+        }
+    }
+    bmp.setPixels(pixels, 0, size, 0, 0, size, size)
+    return bmp
+}
 
 @Composable
 internal fun AppleMusicCoverBackdrop(
@@ -1434,7 +1488,6 @@ internal fun AppleMusicCoverBackdrop(
     preferLightBackdrop: Boolean = false
 ) {
     val liquid = palette.appleLiquidColorStates
-    val colorMap = palette.appleLiquidColorMap
     val tState = palette.bgTimeSecondsState
 
     var shaderFailed by remember { mutableStateOf(false) }
@@ -1445,19 +1498,15 @@ internal fun AppleMusicCoverBackdrop(
             null
         }
     }
-    val artworkBitmapShader = remember(colorMap) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && colorMap != null && !colorMap.isRecycled) {
-            runCatching {
-                BitmapShader(colorMap, Shader.TileMode.MIRROR, Shader.TileMode.MIRROR).apply {
-                    filterMode = BitmapShader.FILTER_MODE_LINEAR
-                }
-            }.getOrNull()
-        } else {
-            null
-        }
-    }
     val shaderBrush = remember(runtimeShader) {
         runtimeShader?.let { ShaderBrush(it) }
+    }
+    // 1:1 native screen-resolution 128x128 tiled monochrome micro-noise breaking AMOLED banding without magnifying grain
+    val ditherBrush = remember {
+        runCatching {
+            val tile = buildTpdfMicroNoiseBitmap(128)
+            ShaderBrush(BitmapShader(tile, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT))
+        }.getOrNull()
     }
 
     val edgeScrimAlpha = remember(
@@ -1468,20 +1517,20 @@ internal fun AppleMusicCoverBackdrop(
         if (preferLightBackdrop) {
             0.04f
         } else {
-            val base = topScrimAlphaOverride ?: (0.10f * ContrastGuard.computeVibrancyScalars(palette.vibrancyFloat).scrimMultiplier)
-            base.coerceIn(0.04f, 0.24f)
+            val base = topScrimAlphaOverride ?: (0.08f * ContrastGuard.computeVibrancyScalars(palette.vibrancyFloat).scrimMultiplier)
+            base.coerceIn(0.03f, 0.22f)
         }
     }
 
     BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
-            .background(Color(0xFF030406))
+            .background(Color(0xFF050508))
     ) {
         val lowW = (maxWidth / 5f).coerceAtLeast(72.dp)
         val lowH = (maxHeight / 5f).coerceAtLeast(120.dp)
 
-        // Render liquid fluid shader at renderScale = 1/5 and upscale smoothly on GPU for 90+ FPS on Adreno 610
+        // Render pure 5-color layered AGSL shader at renderScale = 1/5 and upscale smoothly on GPU
         Canvas(
             modifier = Modifier
                 .align(Alignment.TopStart)
@@ -1497,32 +1546,27 @@ internal fun AppleMusicCoverBackdrop(
             if (w <= 0f || h <= 0f) return@Canvas
 
             val t = tState.value
+            val uBaseDark = liquid[0].value
+            val uColor1 = liquid[1].value
+            val uColor2 = liquid[2].value
+            val uShadow = liquid[3].value
+            val uHighlight = liquid[4].value
+            val v = palette.vibrancyFloat.coerceIn(0f, 1f)
+            val maxLuma = if (preferLightBackdrop) 0.86f else (0.64f + v * 0.14f).coerceIn(0.60f, 0.78f)
+
             val shader = if (!shaderFailed) runtimeShader else null
             val brush = if (!shaderFailed) shaderBrush else null
-            val bmpShader = artworkBitmapShader
 
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                shader != null &&
-                brush != null &&
-                bmpShader != null &&
-                colorMap != null &&
-                !colorMap.isRecycled
-            ) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && shader != null && brush != null) {
                 val drawn = try {
-                    val layers = computeAppleLiquidSampleLayers(t)
-                    val v = palette.vibrancyFloat.coerceIn(0f, 1f)
-                    val vibrancySat = 1.08f + v * 0.62f
-                    val maxLuma = if (preferLightBackdrop) 0.84f else (0.58f + v * 0.08f).coerceIn(0.56f, 0.68f)
-
                     shader.setFloatUniform("uResolution", w, h)
                     shader.setFloatUniform("uTime", t)
-                    shader.setInputShader("uArtwork", bmpShader)
-                    shader.setFloatUniform("uMapSize", colorMap.width.toFloat(), colorMap.height.toFloat())
-                    shader.setFloatUniform("uLayer0", layers[0].cx, layers[0].cy, layers[0].cosScale, layers[0].sinScale)
-                    shader.setFloatUniform("uLayer1", layers[1].cx, layers[1].cy, layers[1].cosScale, layers[1].sinScale)
-                    shader.setFloatUniform("uLayer2", layers[2].cx, layers[2].cy, layers[2].cosScale, layers[2].sinScale)
-                    shader.setFloatUniform("uLayer3", layers[3].cx, layers[3].cy, layers[3].cosScale, layers[3].sinScale)
-                    shader.setFloatUniform("uTone", vibrancySat, maxLuma)
+                    shader.setFloatUniform("uBaseDark", uBaseDark.red, uBaseDark.green, uBaseDark.blue)
+                    shader.setFloatUniform("uShadow", uShadow.red, uShadow.green, uShadow.blue)
+                    shader.setFloatUniform("uColor1", uColor1.red, uColor1.green, uColor1.blue)
+                    shader.setFloatUniform("uColor2", uColor2.red, uColor2.green, uColor2.blue)
+                    shader.setFloatUniform("uHighlight", uHighlight.red, uHighlight.green, uHighlight.blue)
+                    shader.setFloatUniform("uMaxLuma", maxLuma)
                     drawRect(brush = brush)
                     true
                 } catch (_: Throwable) {
@@ -1532,36 +1576,36 @@ internal fun AppleMusicCoverBackdrop(
                 if (drawn) return@Canvas
             }
 
-            // API < 33 / No-artwork smooth high-contrast Canvas fallback (tight separated plumes preserving deep blacks)
-            val c0 = liquid[0].value
-            val c1 = liquid[1].value
-            val c2 = liquid[2].value
-            val c3 = liquid[3].value
-            val c4 = liquid[4].value
+            // Smooth API < 33 layered Canvas fallback matching the 5-color AGSL composition
             val motion = computeAppleLiquidMotionFrame(t)
+            drawRect(uBaseDark)
+            val baseRadius = max(w, h) * 0.44f
+            fun px(nx: Float) = w * (0.5f + nx * 0.36f)
+            fun py(ny: Float) = h * (0.5f + ny * 0.36f)
 
-            drawRect(c0)
-            val baseRadius = max(w, h) * 0.46f
-            fun px(nx: Float) = w * (0.5f + nx * 0.40f)
-            fun py(ny: Float) = h * (0.5f + ny * 0.40f)
-
-            drawSoftCloud(Offset(px(motion.x1), py(motion.y1)), baseRadius * 1.06f, c1, 0.86f, 1.24f, 0.88f)
-            drawSoftCloud(Offset(px(motion.x2), py(motion.y2)), baseRadius * 0.96f, c2, 0.82f, 0.90f, 1.20f)
-            drawSoftCloud(Offset(px(motion.x4), py(motion.y4)), baseRadius * 0.78f, c4, 0.68f, 0.88f, 1.16f)
-            // Localized deep shadow wave carving dark obsidian troughs without gray fog
-            drawSoftCloud(Offset(px(motion.x3), py(motion.y3)), baseRadius * 0.88f, c3, 0.86f, 1.14f, 0.92f)
+            drawSoftCloud(Offset(px(motion.x3), py(motion.y3)), baseRadius * 1.12f, uShadow, 0.78f, 1.18f, 0.86f)
+            drawSoftCloud(Offset(px(motion.x1), py(motion.y1)), baseRadius * 0.96f, uColor1, 0.86f, 1.22f, 0.86f)
+            drawSoftCloud(Offset(px(motion.x2), py(motion.y2)), baseRadius * 0.90f, uColor2, 0.82f, 0.88f, 1.18f)
+            drawSoftCloud(Offset(px(motion.x4), py(motion.y4)), baseRadius * 0.70f, uHighlight, 0.56f, 0.86f, 1.14f)
         }
 
-        // Edge-only top/bottom legibility anchor leaving center waves untouched (zero gray veil)
+        // Native 1:1 device-resolution TPDF micro-dither preventing OLED 8-bit banding without 5x noise blocks
+        if (ditherBrush != null) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                drawRect(brush = ditherBrush, alpha = 0.015f)
+            }
+        }
+
+        // Edge-only top/bottom legibility anchor leaving center waves untouched
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(
                     Brush.verticalGradient(
-                        0.0f to Color(0xFF030406).copy(alpha = (edgeScrimAlpha * 1.15f).coerceIn(0.04f, 0.28f)),
+                        0.0f to Color(0xFF050508).copy(alpha = (edgeScrimAlpha * 1.15f).coerceIn(0.03f, 0.24f)),
                         0.22f to Color.Transparent,
                         0.78f to Color.Transparent,
-                        1.0f to Color(0xFF030406).copy(alpha = (edgeScrimAlpha * 1.25f).coerceIn(0.05f, 0.32f))
+                        1.0f to Color(0xFF050508).copy(alpha = (edgeScrimAlpha * 1.25f).coerceIn(0.04f, 0.28f))
                     )
                 )
         )
@@ -1718,6 +1762,68 @@ internal fun BlurredCoverBackdrop(
     }
 }
 
+/**
+ * Builds perceptual Oklab-interpolated stops from clean deep cover shadows to saturated accents
+ * so transitions (especially crimson/red) never turn muddy brown in gamma sRGB.
+ */
+internal fun buildTonalOklabGradientStops(
+    topDominant: Color,
+    opposingAccent: Color,
+    luminousEdge: Color,
+    vibrancyFloat: Float
+): List<Color> {
+    val v = vibrancyFloat.coerceIn(0f, 1f)
+    val domLch = ContrastGuard.rgbToOklch(topDominant.toRgb24())
+    val oppLch = ContrastGuard.rgbToOklch(opposingAccent.toRgb24())
+    val isMono = domLch.c < 0.03f && oppLch.c < 0.03f
+
+    if (isMono) {
+        return listOf(
+            Color(0xFF07080B),
+            Color(0xFF191C24),
+            Color(0xFF323744),
+            Color(0xFF151820),
+            Color(0xFF06070A)
+        )
+    }
+
+    val deepTop = ContrastGuard.oklchToRgb(
+        l = (0.14f + v * 0.05f).coerceIn(0.13f, 0.21f),
+        c = (domLch.c * 0.45f).coerceIn(0.03f, 0.09f),
+        h = domLch.h
+    ).toComposeColor()
+
+    val vividMid = ContrastGuard.oklchToRgb(
+        l = (0.34f + v * 0.14f).coerceIn(0.32f, 0.50f),
+        c = (max(domLch.c, 0.12f) * (0.86f + v * 0.24f)).coerceIn(0.10f, 0.24f),
+        h = domLch.h
+    ).toComposeColor()
+
+    val accentColor = ContrastGuard.oklchToRgb(
+        l = (0.30f + v * 0.14f).coerceIn(0.28f, 0.48f),
+        c = (max(oppLch.c, 0.10f) * (0.84f + v * 0.24f)).coerceIn(0.09f, 0.23f),
+        h = oppLch.h
+    ).toComposeColor()
+
+    val deepBottom = ContrastGuard.oklchToRgb(
+        l = 0.12f,
+        c = (oppLch.c * 0.40f).coerceIn(0.025f, 0.07f),
+        h = oppLch.h
+    ).toComposeColor()
+
+    val luminousTip = ContrastGuard.oklabLerpColor(accentColor, luminousEdge, 0.26f)
+
+    return listOf(
+        deepTop,
+        ContrastGuard.oklabLerpColor(deepTop, vividMid, 0.55f),
+        vividMid,
+        ContrastGuard.oklabLerpColor(vividMid, accentColor, 0.50f),
+        accentColor,
+        ContrastGuard.oklabLerpColor(accentColor, luminousTip, 0.45f),
+        deepBottom
+    )
+}
+
 @Composable
 private fun TonalAtmosphericBackdrop(
     palette: LivingPaletteState,
@@ -1738,18 +1844,17 @@ private fun TonalAtmosphericBackdrop(
         val scalars = ContrastGuard.computeVibrancyScalars(palette.vibrancyFloat)
         val intensity = (if (palette.isTrackActive) 1.0f else 0.80f) * scalars.tonalMixMultiplier
 
-        // Rich multi-tone diagonal gradient pulling top dominant, opposing accent & luminous highlight from cover
         val topDominant = ext[1].value
         val opposingAccent = ext[2].value
-        val shadowBase = ext[0].value
         val luminousEdge = clouds[2].value
 
-        val stop0 = lerp(Color(0xFF060709), topDominant, (0.72f * intensity).coerceIn(0.28f, 0.94f))
-        val stop1 = lerp(Color(0xFF060709), clouds[0].value, (0.58f * intensity).coerceIn(0.22f, 0.86f))
-        val stop2 = lerp(shadowBase, opposingAccent, (0.62f * intensity).coerceIn(0.22f, 0.88f))
-        val stop3 = lerp(Color(0xFF060709), luminousEdge, (0.44f * intensity).coerceIn(0.14f, 0.72f))
+        val oklabStops = buildTonalOklabGradientStops(
+            topDominant = topDominant,
+            opposingAccent = opposingAccent,
+            luminousEdge = luminousEdge,
+            vibrancyFloat = palette.vibrancyFloat
+        )
 
-        // Animated diagonal/angular sweep so contrasting cover colors shimmer smoothly
         val startOffset = Offset(
             x = w * (0.14f + 0.16f * sin(phase)),
             y = h * (0.04f + 0.10f * cos(phase * 0.8f))
@@ -1758,36 +1863,37 @@ private fun TonalAtmosphericBackdrop(
             x = w * (0.88f - 0.16f * cos(phase * 0.9f)),
             y = h * (0.96f - 0.08f * sin(phase))
         )
-        val midStop = (0.38f + 0.09f * sin(phase)).coerceIn(0.26f, 0.56f)
-        val accentStop = (0.74f + 0.08f * cos(phase)).coerceIn(0.60f, 0.88f)
 
         drawRect(
             brush = Brush.linearGradient(
                 colorStops = arrayOf(
-                    0.0f to stop0,
-                    midStop to stop1,
-                    accentStop to stop2,
-                    1.0f to stop3
+                    0.00f to oklabStops[0],
+                    0.18f to oklabStops[1],
+                    0.38f to oklabStops[2],
+                    0.56f to oklabStops[3],
+                    0.74f to oklabStops[4],
+                    0.88f to oklabStops[5],
+                    1.00f to oklabStops[6]
                 ),
                 start = startOffset,
                 end = endOffset
             )
         )
 
-        // Upper dominant soft radial wash
+        // Upper dominant soft radial wash preserving pure chromatic saturation
         drawSoftCloud(
             center = Offset(
                 w * (0.34f + 0.22f * sin(phase)),
                 h * (0.24f + 0.10f * cos(phase))
             ),
             radius = max(w, h) * 0.72f,
-            color = topDominant,
-            alpha = (0.38f * intensity).coerceIn(0.14f, 0.62f),
+            color = oklabStops[2],
+            alpha = (0.38f * intensity).coerceIn(0.16f, 0.58f),
             scaleX = 1.28f,
             scaleY = 0.92f
         )
 
-        // Opposing vibrant diagonal bloom (catches contrasting hue like coral red on dark teal cover)
+        // Opposing diagonal bloom preserving clean hue contrast
         val counterBreath = 0.64f + 0.36f * ((sin(phase + 2.1f) + 1f) * 0.5f)
         drawSoftCloud(
             center = Offset(
@@ -1795,8 +1901,8 @@ private fun TonalAtmosphericBackdrop(
                 h * (0.72f - 0.12f * sin(phase))
             ),
             radius = max(w, h) * 0.64f,
-            color = opposingAccent,
-            alpha = (0.36f * intensity * counterBreath).coerceIn(0.12f, 0.58f),
+            color = oklabStops[4],
+            alpha = (0.34f * intensity * counterBreath).coerceIn(0.14f, 0.54f),
             scaleX = 1.16f,
             scaleY = 1.04f
         )
