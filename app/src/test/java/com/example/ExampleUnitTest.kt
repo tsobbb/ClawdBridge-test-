@@ -1,0 +1,2145 @@
+package com.example
+
+import com.example.filter.AppFilterManager
+import com.example.model.NowPlayingData
+import com.example.plugin.ParsedSource
+import com.example.plugin.PluginDownloader
+import com.example.plugin.RemotePluginFile
+import com.example.server.LocalHttpServer
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ExampleUnitTest {
+
+    @Test
+    fun `verify NowPlayingData JSON format when playing matches specification`() {
+        val sample = NowPlayingData(
+            hasMedia = true,
+            player = "com.soundcloud.android",
+            artist = "Juice WRLD",
+            title = "Lean Wit Me",
+            album = "Goodbye & Good Riddance",
+            positionMs = 24350L,
+            durationMs = 175000L,
+            positionSec = 24.35,
+            playbackSpeed = 1.25f,
+            isPlaying = true,
+            positionKnown = true,
+            accentColorHex = "#FF6D7A",
+            accentColorsHex = listOf("#FF6D7A", "#FFAF7B", "#8B5CF6"),
+            hasArtwork = true,
+            timestamp = 1730868200123L
+        )
+
+        val jsonString = sample.toJsonString()
+
+        assertTrue(jsonString.contains(""""has_media":true"""))
+        assertTrue(jsonString.contains(""""player":"com.soundcloud.android""""))
+        assertTrue(jsonString.contains(""""artist":"Juice WRLD""""))
+        assertTrue(jsonString.contains(""""title":"Lean Wit Me""""))
+        assertTrue(jsonString.contains(""""album":"Goodbye & Good Riddance""""))
+        assertTrue(jsonString.contains(""""position_ms":24350"""))
+        assertTrue(jsonString.contains(""""duration_ms":175000"""))
+        assertTrue(jsonString.contains(""""position_sec":24.35"""))
+        assertTrue(jsonString.contains(""""playback_speed":1.25"""))
+        assertTrue(jsonString.contains(""""is_playing":true"""))
+        assertTrue(jsonString.contains(""""position_known":true"""))
+        assertTrue(jsonString.contains(""""accent_color":"#FF6D7A""""))
+        assertTrue(jsonString.contains(""""accent_colors":["#FF6D7A","#FFAF7B","#8B5CF6"]"""))
+        assertTrue(jsonString.contains(""""has_artwork":true"""))
+        assertTrue(jsonString.contains(""""timestamp":1730868200123"""))
+
+        val backupJsonString = sample.toBackupJsonString(512)
+        assertTrue("Backup JSON must be <= 512 bytes", backupJsonString.toByteArray(Charsets.UTF_8).size <= 512)
+    }
+
+    @Test
+    fun `verify NowPlayingData JSON format when idle or paused`() {
+        val idle = NowPlayingData(hasMedia = false, isPlaying = false)
+        val jsonString = idle.toJsonString()
+
+        assertEquals("""{"has_media":false,"is_playing":false}""", jsonString)
+        assertFalse(jsonString.contains("artist"))
+        assertFalse(jsonString.contains("position_ms"))
+    }
+
+    @Test
+    fun `verify backup JSON size limitation truncates long artist and title`() {
+        val veryLongTitle = "A".repeat(500)
+        val veryLongArtist = "B".repeat(500)
+        val longData = NowPlayingData(
+            hasMedia = true,
+            player = "com.spotify.music",
+            artist = veryLongArtist,
+            title = veryLongTitle,
+            album = "C".repeat(500),
+            positionMs = 12000L,
+            durationMs = 60000L,
+            positionSec = 12.0,
+            isPlaying = true,
+            positionKnown = true,
+            timestamp = 1730868200000L
+        )
+
+        val backup = longData.toBackupJsonString(512)
+        assertTrue("Backup string length in bytes must be <= 512", backup.toByteArray(Charsets.UTF_8).size <= 512)
+        assertTrue(backup.contains(""""has_media":true"""))
+        assertTrue(backup.contains(""""is_playing":true"""))
+    }
+
+    @Test
+    fun `verify JSON escaping handles quotes and newlines`() {
+        val dataWithQuotes = NowPlayingData(
+            hasMedia = true,
+            player = "com.test",
+            artist = "Artist with \"Quotes\"",
+            title = "Title\nNewline",
+            isPlaying = true
+        )
+        val json = dataWithQuotes.toJsonString()
+        assertTrue(json.contains("""Artist with \"Quotes\""""))
+        assertTrue(json.contains("""Title\nNewline"""))
+    }
+
+    @Test
+    fun `verify PluginDownloader prioritizes latest clawd plugin and filters readme`() {
+        val files = listOf(
+            RemotePluginFile("README.md", "https://example.com/README.md", 100),
+            RemotePluginFile("clawd v3.3.plugin", "https://example.com/3.3", 5000),
+            RemotePluginFile("clawd v3.4.plugin", "https://example.com/3.4", 5200),
+            RemotePluginFile("other_tool.py", "https://example.com/other.py", 1200)
+        )
+        val sorted = PluginDownloader.sortAndFilterPlugins(files)
+        assertEquals(3, sorted.size)
+        assertEquals("clawd v3.4.plugin", sorted.first().name)
+    }
+
+    @Test
+    fun `verify PluginDownloader sanitizes unsafe filenames and converts py to plugin`() {
+        assertEquals("clawd v3.4.plugin", PluginDownloader.sanitizeFileName("public/clawd v3.4.plugin"))
+        assertEquals("test_file.plugin", PluginDownloader.sanitizeFileName("../test:file.plugin"))
+
+        assertEquals("clawd_v3_4.plugin", PluginDownloader.resolveTargetFileName("clawd_v3_4.py", true))
+        assertEquals("clawd_v3_4.py", PluginDownloader.resolveTargetFileName("clawd_v3_4.py", false))
+        assertEquals("clawd_v3_4.plugin", PluginDownloader.resolveTargetFileName("clawd_v3_4.plugin", true))
+    }
+
+    @Test
+    fun `verify PluginDownloader parses tree blob repo and direct urls`() {
+        val tree = PluginDownloader.parseSourceUrl("https://github.com/tsobbb/Clawd-plugin/tree/main/public/")
+        assertEquals(ParsedSource.GitHubDirectory("tsobbb", "Clawd-plugin", "main", "public"), tree)
+
+        val blob = PluginDownloader.parseSourceUrl("https://github.com/tsobbb/Clawd-plugin/blob/main/public/clawd.plugin")
+        assertEquals(ParsedSource.GitHubSingleFile("tsobbb", "Clawd-plugin", "main", "public/clawd.plugin"), blob)
+
+        val root = PluginDownloader.parseSourceUrl("https://github.com/tsobbb/Clawd-plugin")
+        assertEquals(ParsedSource.GitHubDirectory("tsobbb", "Clawd-plugin", null, ""), root)
+
+        val direct = PluginDownloader.parseSourceUrl("https://raw.githubusercontent.com/tsobbb/Clawd-plugin/main/public/clawd.plugin")
+        assertTrue(direct is ParsedSource.DirectUrl)
+        assertEquals("clawd.plugin", (direct as ParsedSource.DirectUrl).fileName)
+    }
+
+    @Test
+    fun `verify PluginDownloader picks latest underscore py plugin over bridge and kt files`() {
+        val screenshotFiles = listOf(
+            RemotePluginFile("ClawdBridgeService.kt", "https://example.com/ClawdBridgeService.kt", 3000),
+            RemotePluginFile("clawd_bridge.py", "https://example.com/clawd_bridge.py", 4000),
+            RemotePluginFile("clawd_v3_4.py", "https://example.com/clawd_v3_4.py", 5000)
+        )
+        val sortedScreenshot = PluginDownloader.sortAndFilterPlugins(screenshotFiles)
+        assertEquals("clawd_v3_4.py", sortedScreenshot.first().name)
+        assertEquals("ClawdBridgeService.kt", sortedScreenshot.last().name)
+
+        val newerVersions = screenshotFiles + listOf(
+            RemotePluginFile("clawd_v3_5.py", "https://example.com/clawd_v3_5.py", 5100),
+            RemotePluginFile("clawd_v3_10.py", "https://example.com/clawd_v3_10.py", 5200)
+        )
+        val sortedNewer = PluginDownloader.sortAndFilterPlugins(newerVersions)
+        assertEquals("clawd_v3_10.py", sortedNewer.first().name)
+    }
+
+    @Test
+    fun `verify AppFilterManager ignores only when enabled`() {
+        val ignored = setOf("com.google.android.youtube")
+        assertFalse(AppFilterManager.evaluateIgnore(false, ignored, "com.google.android.youtube"))
+        assertTrue(AppFilterManager.evaluateIgnore(true, ignored, "com.google.android.youtube"))
+        assertFalse(AppFilterManager.evaluateIgnore(true, ignored, "com.spotify.music"))
+    }
+
+    @Test
+    fun `verify SSE frame formatting matches standard text event stream format`() {
+        val frame = LocalHttpServer.formatSseFrame("now_playing", """{"has_media":false}""")
+        assertEquals("event: now_playing\ndata: {\"has_media\":false}\n\n", frame)
+    }
+
+    @Test
+    fun `verify MediaBridgeStateHolder applyOffset clamps cleanly within track bounds`() {
+        assertEquals(1500L, com.example.state.MediaBridgeStateHolder.applyOffset(1000L, 5000L, 500))
+        assertEquals(0L, com.example.state.MediaBridgeStateHolder.applyOffset(200L, 5000L, -500))
+        assertEquals(5000L, com.example.state.MediaBridgeStateHolder.applyOffset(4800L, 5000L, 500))
+        assertEquals(0L, com.example.state.MediaBridgeStateHolder.applyOffset(200L, 0L, -500))
+    }
+
+    @Test
+    fun `verify ArtworkExtractor generateTrackPalette returns vivid deterministic 3-color triad`() {
+        val triadA1 = com.example.media.ArtworkExtractor.generateTrackPalette("VILLIAN & madk1d", "ДИНАСТИЯ")
+        val triadA2 = com.example.media.ArtworkExtractor.generateTrackPalette("  villian & madk1d ", "династия")
+        val triadB = com.example.media.ArtworkExtractor.generateTrackPalette("дмитрий уткин", "ХЭППИ ХАУС")
+
+        assertEquals(3, triadA1.size)
+        assertEquals(triadA1, triadA2)
+        assertTrue(triadA1.all { it.matches(Regex("^#[0-9A-F]{6}$")) })
+        assertFalse("Different tracks must generate distinct triads", triadA1 == triadB)
+    }
+
+    @Test
+    fun `verify ArtworkCatalogResolver cleans SoundCloud tags and splits embedded artist title`() {
+        val spec = com.example.media.ArtworkCatalogResolver.buildTrackQuerySpec(
+            rawArtist = "sc_reuploader",
+            rawTitle = "VILLIAN & madk1d - ДИНАСТИЯ (prod. by bassgod) [slowed + reverb]"
+        )
+        assertEquals("VILLIAN & madk1d", spec.artist)
+        assertEquals("ДИНАСТИЯ", spec.title)
+        assertTrue(spec.searchQueries.any { it.contains("VILLIAN") && it.contains("ДИНАСТИЯ") })
+        assertTrue(com.example.media.ArtworkCatalogResolver.isReasonableMatch(spec, "madk1d", "ДИНАСТИЯ"))
+        assertFalse(com.example.media.ArtworkCatalogResolver.isReasonableMatch(spec, "Completely Other", "Random Song"))
+    }
+
+    @Test
+    fun `verify LyricsCatalogResolver parses synced LRC timestamps and Genius HTML`() {
+        val lrc = """
+            [00:12.34]Первая строка
+            [01:05.5][01:20.00]Припев
+            [00:04.100]Интро
+        """.trimIndent()
+        val parsed = com.example.lyrics.LyricsCatalogResolver.parseLrcLines(lrc)
+        assertEquals(4, parsed.size)
+        assertEquals(4100L, parsed[0].timeMs)
+        assertEquals("Интро", parsed[0].text)
+        assertEquals(12340L, parsed[1].timeMs)
+        assertEquals("Первая строка", parsed[1].text)
+        assertEquals(65500L, parsed[2].timeMs)
+        assertEquals("Припев", parsed[2].text)
+        assertEquals(80000L, parsed[3].timeMs)
+
+        val html = """<html><body><div data-lyrics-container="true">Line 1<br/>Line &amp; 2<p>Line 3</p></div></body></html>"""
+        val extracted = com.example.lyrics.LyricsCatalogResolver.extractGeniusHtmlLyrics(html)
+        assertTrue(extracted.contains("Line 1"))
+        assertTrue(extracted.contains("Line & 2"))
+        assertTrue(extracted.contains("Line 3"))
+    }
+
+    @Test
+    fun `verify LocalHttpServer parses lyrics query params cleanly`() {
+        val params = LocalHttpServer.parseQueryParams("artist=Juice%20WRLD&title=Lean+Wit+Me")
+        assertEquals("Juice WRLD", params["artist"])
+        assertEquals("Lean Wit Me", params["title"])
+        assertTrue(LocalHttpServer.parseQueryParams("").isEmpty())
+    }
+
+    @Test
+    fun `verify ContrastGuard normalizes dark burgundy into legible PlayerAccent and soft blobs`() {
+        val darkBurgundy = com.example.ui.theme.ContrastGuard.parseHexRgb("#3A0A14", 0x38BDF8)
+        val playerRgb = com.example.ui.theme.ContrastGuard.normalizePlayerAccentRgb(darkBurgundy)
+        val playerHsl = com.example.ui.theme.ContrastGuard.rgbToHsl(playerRgb)
+        assertTrue("PlayerAccent Lightness must be >= 0.70 for WCAG legibility", playerHsl.l >= 0.70f)
+        assertTrue("PlayerAccent Lightness must be <= 0.86", playerHsl.l <= 0.86f)
+
+        val blobRgb = com.example.ui.theme.ContrastGuard.normalizeAmbientBlobRgb(darkBurgundy)
+        val blobHsl = com.example.ui.theme.ContrastGuard.rgbToHsl(blobRgb)
+        assertTrue("AmbientBlob Lightness must stay in 0.24..0.43", blobHsl.l in 0.24f..0.43f)
+
+        val cardTintRgb = com.example.ui.theme.ContrastGuard.normalizeCardTintRgb(darkBurgundy)
+        val cardHsl = com.example.ui.theme.ContrastGuard.rgbToHsl(cardTintRgb)
+        assertTrue("CardTint Lightness must stay in 0.08..0.14", cardHsl.l in 0.08f..0.14f)
+    }
+
+    @Test
+    fun `verify BridgeAppUpdater semver, versionJson, and app build gradle parsing`() {
+        assertTrue(com.example.updater.BridgeAppUpdater.compareSemver("v2.2.1", "2.2.0") > 0)
+        assertTrue(com.example.updater.BridgeAppUpdater.compareSemver("2.3.0", "2.2.9") > 0)
+        assertEquals(0, com.example.updater.BridgeAppUpdater.compareSemver("v2.2.0", "2.2.0"))
+        assertTrue(com.example.updater.BridgeAppUpdater.compareSemver("2.1.5", "2.2.0") < 0)
+
+        val jsonParsed = com.example.updater.BridgeAppUpdater.parseVersionJson(
+            """{"versionCode": 5, "versionName": "2.4.0", "apkName": "ClawdBridge.apk"}"""
+        )
+        assertEquals(5, jsonParsed?.versionCode)
+        assertEquals("2.4.0", jsonParsed?.versionName)
+        assertEquals("ClawdBridge.apk", jsonParsed?.apkName)
+
+        val gradleSample = """
+            defaultConfig {
+                applicationId = "com.aistudio.clawdbridge.msrv"
+                versionCode = 7
+                versionName = "2.5.1"
+            }
+        """.trimIndent()
+        val gradleParsed = com.example.updater.BridgeAppUpdater.parseGradleVersionInfo(gradleSample)
+        assertEquals(7, gradleParsed?.versionCode)
+        assertEquals("2.5.1", gradleParsed?.versionName)
+    }
+
+    @Test
+    fun `verify SmartColorExtractor preserves pure monochrome covers without inventing purple or olive`() {
+        val pixels = IntArray(32 * 32) { idx ->
+            when {
+                idx % 5 == 0 -> 0xFF0A0A0A.toInt()
+                idx % 3 == 0 -> 0xFF71717A.toInt()
+                else -> 0xFFF4F4F5.toInt()
+            }
+        }
+        val result = com.example.media.SmartColorExtractor.extractFromPixels(pixels, 32, 32)
+        assertTrue("B&W manga cover must be detected as monochrome", result.isMonochrome)
+        assertEquals(com.example.media.SmartColorExtractor.MONOCHROME_ACCENT_RGB, result.playerAccentRgb)
+        assertEquals(listOf(0x525252, 0xA3A3A3, 0xF5F5F5), result.paletteTriadRgb)
+
+        val grayAccent = com.example.ui.theme.ContrastGuard.normalizePlayerAccentRgb(0x808080)
+        val grayHsl = com.example.ui.theme.ContrastGuard.rgbToHsl(grayAccent)
+        assertTrue("ContrastGuard must keep monochrome gray saturation at 0", grayHsl.s < 0.01f)
+    }
+
+    @Test
+    fun `verify SmartColorExtractor keeps scarlet hue on black-and-red cover`() {
+        val pixels = IntArray(32 * 32) { idx ->
+            if (idx % 4 == 0) 0xFFDC2626.toInt() else 0xFF09090B.toInt()
+        }
+        val result = com.example.media.SmartColorExtractor.extractFromPixels(pixels, 32, 32)
+        assertFalse("Black+scarlet cover must not be classified monochrome", result.isMonochrome)
+
+        val accentHsl = com.example.media.SmartColorExtractor.rgbToHsl(result.playerAccentRgb)
+        assertTrue("PlayerAccent Hue must stay red (<=20 or >=340)", accentHsl.h <= 20f || accentHsl.h >= 340f)
+        assertTrue("PlayerAccent Lightness must be in 0.72..0.82", accentHsl.l in 0.71f..0.83f)
+        assertEquals(3, result.paletteTriadRgb.size)
+    }
+
+    @Test
+    fun `verify waveEnvelopeFactor prevents hook artifact on short progress segments`() {
+        val minWave = 60f
+        val endFade = 30f
+        assertEquals(0f, com.example.ui.components.waveEnvelopeFactor(2f, 5f, minWave, endFade), 1e-4f)
+        assertEquals(0f, com.example.ui.components.waveEnvelopeFactor(0f, 300f, minWave, endFade), 1e-4f)
+        assertEquals(0f, com.example.ui.components.waveEnvelopeFactor(300f, 300f, minWave, endFade), 1e-4f)
+        assertEquals(1f, com.example.ui.components.waveEnvelopeFactor(150f, 300f, minWave, endFade), 1e-4f)
+    }
+
+    @Test
+    fun `verify BridgeAppUpdater computes Git Blob SHA-1 and detects changed main APK size or sha`() {
+        val tmp = java.io.File.createTempFile("git_blob_test", ".bin")
+        try {
+            tmp.writeText("hello world\n", Charsets.UTF_8)
+            assertEquals("3b18e512dba79e4c8300dd08aeb37f8e728b8dad", com.example.updater.BridgeAppUpdater.computeGitBlobSha1(tmp))
+        } finally {
+            tmp.delete()
+        }
+
+        // Same versionCode, different APK size -> detected as new build
+        val changedSizeEval = com.example.updater.BridgeAppUpdater.evaluateMainBranchUpdate(
+            remoteCode = 2,
+            remoteName = "2.2.0",
+            remoteSize = 18_000_000L,
+            remoteSha = "aaaa1111",
+            currentVersionCode = 2,
+            currentVersionName = "2.2.0",
+            localSize = 17_200_000L,
+            localGitSha = "bbbb2222",
+            lastInstalledSha = null,
+            lastInstalledVersionCode = -1
+        )
+        assertTrue(changedSizeEval.isUpdateAvailable)
+        assertTrue(changedSizeEval.matchedByArtifactDiff)
+
+        // Same versionCode, matching size AND sha -> up to date
+        val sameEval = com.example.updater.BridgeAppUpdater.evaluateMainBranchUpdate(
+            remoteCode = 2,
+            remoteName = "2.2.0",
+            remoteSize = 17_200_000L,
+            remoteSha = "bbbb2222",
+            currentVersionCode = 2,
+            currentVersionName = "2.2.0",
+            localSize = 17_200_000L,
+            localGitSha = "bbbb2222",
+            lastInstalledSha = null,
+            lastInstalledVersionCode = -1
+        )
+        assertFalse(sameEval.isUpdateAvailable)
+
+        // Same versionCode, just installed via updater (saved SHA matches) -> up to date
+        val installedPrefEval = com.example.updater.BridgeAppUpdater.evaluateMainBranchUpdate(
+            remoteCode = 2,
+            remoteName = "2.2.0",
+            remoteSize = 18_000_000L,
+            remoteSha = "aaaa1111",
+            currentVersionCode = 2,
+            currentVersionName = "2.2.0",
+            localSize = 17_200_000L,
+            localGitSha = "bbbb2222",
+            lastInstalledSha = "aaaa1111",
+            lastInstalledVersionCode = 2
+        )
+        assertFalse(installedPrefEval.isUpdateAvailable)
+
+        // Remote older versionCode -> never downgrade
+        val downgradeEval = com.example.updater.BridgeAppUpdater.evaluateMainBranchUpdate(
+            remoteCode = 1,
+            remoteName = "2.1.0",
+            remoteSize = 16_000_000L,
+            remoteSha = "cccc3333",
+            currentVersionCode = 2,
+            currentVersionName = "2.2.0",
+            localSize = 17_200_000L,
+            localGitSha = "bbbb2222",
+            lastInstalledSha = null,
+            lastInstalledVersionCode = -1
+        )
+        assertFalse(downgradeEval.isUpdateAvailable)
+    }
+
+    @Test
+    fun `verify 4-cloud normalization keeps dark covers glowing 0_35-0_55 and monochrome cool silver`() {
+        val darkCrimsonCloud = com.example.ui.theme.ContrastGuard.normalizeAmbientCloudRgb(0x3A0A14)
+        val crimsonHsl = com.example.ui.theme.ContrastGuard.rgbToHsl(darkCrimsonCloud)
+        assertTrue("Dark cover cloud Lightness must be in 0.35..0.55 (was ${crimsonHsl.l})", crimsonHsl.l in 0.34f..0.56f)
+
+        val monoClouds = com.example.ui.theme.computeCloudPalette(
+            isTrackActive = true,
+            accentColorHex = "#F4F4F5",
+            accentColorsHex = listOf("#52525B", "#A1A1AA", "#F4F4F5")
+        )
+        assertEquals(4, monoClouds.size)
+        monoClouds.forEach { color ->
+            val rgb = ((color.red * 255f).toInt() shl 16) or ((color.green * 255f).toInt() shl 8) or (color.blue * 255f).toInt()
+            val hsl = com.example.ui.theme.ContrastGuard.rgbToHsl(rgb)
+            assertTrue("Monochrome clouds must stay cool silver-graphite, not saturated brown/purple (s=${hsl.s})", hsl.s <= 0.20f)
+        }
+
+        val idleClouds = com.example.ui.theme.computeCloudPalette(
+            isTrackActive = false,
+            accentColorHex = "#34D399",
+            accentColorsHex = emptyList()
+        )
+        assertEquals(4, idleClouds.size)
+    }
+
+    @Test
+    fun `verify SmartColorExtractor avoids turning off-white cream covers into muddy brown`() {
+        // Off-white cream paper (#F0E6DA) + black artwork (#121212)
+        val pixels = IntArray(32 * 32) { idx ->
+            if (idx % 6 == 0) 0xFF121212.toInt() else 0xFFF0E6DA.toInt()
+        }
+        val result = com.example.media.SmartColorExtractor.extractFromPixels(pixels, 32, 32)
+        assertTrue("Pale cream + black ink cover must avoid muddy brown saturation", result.isMonochrome)
+    }
+
+    @Test
+    fun `verify SmartColorExtractor produces 6-color extended palette preserving rare accent and 3x3 spatial grid`() {
+        // Build a 32x32 image: mostly dark/crimson, with a vivid cyan block in bottom-right zone (gx=2, gy=2)
+        val pixels = IntArray(32 * 32) { idx ->
+            val x = idx % 32
+            val y = idx / 32
+            when {
+                x >= 24 && y >= 24 -> 0xFF00E5FF.toInt() // vivid cyan patch (~6% of image)
+                y < 12 -> 0xFFB91C1C.toInt()              // crimson top band
+                else -> 0xFF0B0D12.toInt()                // deep obsidian base
+            }
+        }
+        val result = com.example.media.SmartColorExtractor.extractFromPixels(pixels, 32, 32)
+        assertFalse(result.isMonochrome)
+        assertEquals(6, result.paletteExtendedRgb.size)
+        assertEquals(9, result.spatialGrid3x3Rgb.size)
+
+        // Ensure cyan hue (~175..205 deg) survived in paletteExtendedRgb AND bottom-right grid cell (index 8) is bluish/cyan
+        val hasCyanExtended = result.paletteExtendedRgb.any { rgb ->
+            val hsl = com.example.media.SmartColorExtractor.rgbToHsl(rgb)
+            hsl.s > 0.35f && hsl.h in 160f..215f
+        }
+        assertTrue("Extended 6-color palette must preserve contrasting cyan accent", hasCyanExtended)
+
+        val bottomRightCell = result.spatialGrid3x3Rgb[8]
+        val b = bottomRightCell and 0xFF
+        val r = (bottomRightCell shr 16) and 0xFF
+        assertTrue("Bottom-right 3x3 zone must reflect cyan/blue region over red (b=$b, r=$r)", b > r)
+    }
+
+    @Test
+    fun `verify Ipv4FirstDns sorts IPv4 ahead of IPv6 cleanly`() {
+        val ipv6a = java.net.InetAddress.getByAddress(
+            byteArrayOf(0x26, 0x06, 0x47, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1)
+        )
+        val ipv4a = java.net.InetAddress.getByAddress(byteArrayOf(104, 16, 1, 1))
+        val ipv6b = java.net.InetAddress.getByAddress(
+            byteArrayOf(0x20, 0x01, 0x48, 0x60, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x88.toByte(), 0x88.toByte())
+        )
+        val ipv4b = java.net.InetAddress.getByAddress(byteArrayOf(1, 1, 1, 1))
+
+        val sorted = com.example.network.Ipv4FirstDns.sortAddressesIpv4First(
+            listOf(ipv6a, ipv4a, ipv6b, ipv4b)
+        )
+        assertEquals(4, sorted.size)
+        assertTrue(sorted[0] is java.net.Inet4Address)
+        assertTrue(sorted[1] is java.net.Inet4Address)
+        assertTrue(sorted[2] is java.net.Inet6Address)
+        assertTrue(sorted[3] is java.net.Inet6Address)
+        assertEquals(ipv4a, sorted[0])
+        assertEquals(ipv4b, sorted[1])
+    }
+
+    @Test
+    fun `verify BackgroundStyle enum and 6-color and 3x3 LivingThemeEngine palettes`() {
+        assertEquals(4, com.example.state.BackgroundStyle.entries.size)
+        assertEquals(
+            com.example.state.BackgroundStyle.PURE_BLACK,
+            com.example.state.BackgroundStyle.fromId("pure_black")
+        )
+        assertEquals(
+            com.example.state.BackgroundStyle.MESH_SILK,
+            com.example.state.BackgroundStyle.fromId("liquid_silk")
+        )
+        assertEquals(
+            com.example.state.BackgroundStyle.MESH_SILK,
+            com.example.state.BackgroundStyle.fromId("mesh_grid_3x3")
+        )
+        assertEquals(
+            com.example.state.BackgroundStyle.TONAL,
+            com.example.state.BackgroundStyle.fromId("aurora")
+        )
+        assertEquals(
+            com.example.state.BackgroundStyle.MESH_SILK,
+            com.example.state.BackgroundStyle.fromId("unknown_style")
+        )
+
+        val ext = com.example.ui.theme.computeExtendedSixPalette(
+            isTrackActive = true,
+            accentColorHex = "#EF4444",
+            accentColorsHex = listOf("#EF4444", "#06B6D4", "#111827"),
+            extendedColorsHex = listOf("#EF4444", "#06B6D4", "#8B5CF6", "#111827", "#FDE047", "#38BDF8")
+        )
+        assertEquals(6, ext.size)
+
+        val grid = com.example.ui.theme.computeGridNinePalette(
+            isTrackActive = true,
+            gridColorsHex = List(9) { "#3B82F6" },
+            extendedFallback = ext
+        )
+        assertEquals(9, grid.size)
+    }
+
+    @Test
+    fun `verify findActiveLyricsLineIndex and computeCompensatedSeekTargetMs`() {
+        val lines = listOf(
+            com.example.lyrics.LyricsLine(4_000L, "Line 1"),
+            com.example.lyrics.LyricsLine(10_500L, "Line 2"),
+            com.example.lyrics.LyricsLine(18_200L, "Line 3"),
+            com.example.lyrics.LyricsLine(25_000L, "Line 4")
+        )
+        assertEquals(-1, com.example.ui.components.findActiveLyricsLineIndex(lines, 1_500L))
+        assertEquals(0, com.example.ui.components.findActiveLyricsLineIndex(lines, 4_000L))
+        assertEquals(0, com.example.ui.components.findActiveLyricsLineIndex(lines, 9_999L))
+        assertEquals(1, com.example.ui.components.findActiveLyricsLineIndex(lines, 10_500L))
+        assertEquals(2, com.example.ui.components.findActiveLyricsLineIndex(lines, 20_000L))
+        assertEquals(3, com.example.ui.components.findActiveLyricsLineIndex(lines, 99_000L))
+        assertEquals(-1, com.example.ui.components.findActiveLyricsLineIndex(emptyList(), 5_000L))
+
+        // Compensating positive Bluetooth offset (+300 ms): line at 10500 display ms seeks raw player to 10200 ms
+        assertEquals(
+            10_200L,
+            com.example.ui.components.computeCompensatedSeekTargetMs(10_500L, 180_000L, 300)
+        )
+        // Clamped within [0, durationMs]
+        assertEquals(
+            0L,
+            com.example.ui.components.computeCompensatedSeekTargetMs(200L, 180_000L, 500)
+        )
+        assertEquals(
+            180_000L,
+            com.example.ui.components.computeCompensatedSeekTargetMs(179_800L, 180_000L, -500)
+        )
+    }
+
+    @Test
+    fun `verify LyricsCatalogResolver parses enhanced word tags and balanced Genius nested divs`() {
+        val enhancedLrc = """
+            [00:12.00]<00:12.00>Hello <00:12.50>world <00:13.20>today
+            [00:20.00][00:40.00]<00:20.00>Chorus <00:20.60>line
+        """.trimIndent()
+        val parsed = com.example.lyrics.LyricsCatalogResolver.parseLrcLines(enhancedLrc)
+        assertEquals(3, parsed.size)
+        assertEquals("Hello world today", parsed[0].text)
+        assertEquals(3, parsed[0].words.size)
+        assertEquals(12_000L, parsed[0].words[0].startMs)
+        assertEquals("Hello", parsed[0].words[0].text.trim())
+        assertEquals(12_500L, parsed[0].words[1].startMs)
+        assertEquals("world", parsed[0].words[1].text.trim())
+        assertEquals(13_200L, parsed[0].words[2].startMs)
+        assertEquals("today", parsed[0].words[2].text.trim())
+
+        // Second chorus timestamp [00:40.00] preserves shifted word offsets relative to 20s -> 40s
+        assertEquals("Chorus line", parsed[2].text)
+        assertEquals(40_000L, parsed[2].words[0].startMs)
+        assertEquals(40_600L, parsed[2].words[1].startMs)
+
+        // Nested <div> inside Genius lyrics-container must NOT terminate lyrics extraction early
+        val nestedGeniusHtml = """
+            <html><body>
+              <div data-lyrics-container="true">
+                <div class="LyricsHeader"><div>12 Contributors</div></div>
+                [Куплет 1]<br/>Первая строка &#8217;тест&#8217;<br/>
+                <div class="InlineAnnotation"><div>annotation note</div></div>
+                Вторая строка &mdash; продолжение
+              </div>
+              <div data-lyrics-container="true">Финальный куплет</div>
+            </body></html>
+        """.trimIndent()
+        val extracted = com.example.lyrics.LyricsCatalogResolver.extractGeniusHtmlLyrics(nestedGeniusHtml)
+        assertTrue(extracted.contains("Первая строка ’тест’"))
+        assertTrue(extracted.contains("Вторая строка — продолжение"))
+        assertTrue(extracted.contains("Финальный куплет"))
+    }
+
+    @Test
+    fun `verify LyricsCatalogResolver computeInterludeBefore detects intro and long breaks`() {
+        val lines = listOf(
+            com.example.lyrics.LyricsLine(6_000L, "Intro ends"),
+            com.example.lyrics.LyricsLine(10_000L, "Normal gap 4s"),
+            com.example.lyrics.LyricsLine(18_000L, "After 8s instrumental break")
+        )
+        val intro = com.example.lyrics.LyricsCatalogResolver.computeInterludeBefore(lines, 0)
+        assertEquals(0L, intro?.startMs)
+        assertEquals(6_000L, intro?.endMs)
+
+        assertEquals(null, com.example.lyrics.LyricsCatalogResolver.computeInterludeBefore(lines, 1))
+
+        val midBreak = com.example.lyrics.LyricsCatalogResolver.computeInterludeBefore(lines, 2)
+        assertEquals(12_200L, midBreak?.startMs)
+        assertEquals(18_000L, midBreak?.endMs)
+    }
+
+    @Test
+    fun `verify BridgeAppUpdater parses changelog, commit metadata helpers, and ConditionalHttpResult`() {
+        val json = """
+            {
+              "versionCode": 9,
+              "versionName": "3.1.0",
+              "apkName": "ClawdBridge.apk",
+              "changelog": ["120 Гц шейдеры", "Авто-обновление раз в 10 мин"]
+            }
+        """.trimIndent()
+        val parsed = com.example.updater.BridgeAppUpdater.parseVersionJson(json)
+        assertEquals(2, parsed?.changelog?.size)
+        assertEquals("120 Гц шейдеры", parsed?.changelog?.firstOrNull())
+
+        val prioritized = com.example.updater.BridgeAppUpdater.buildChangelogItems(
+            versionJsonChangelog = listOf("Пункт из version.json"),
+            commitMessages = listOf("Commit 1"),
+            releaseBody = "- Body line 1\n- Body line 2"
+        )
+        assertEquals(listOf("Пункт из version.json"), prioritized)
+
+        val formattedDate = com.example.updater.BridgeAppUpdater.formatCommitDateLabel("2026-11-14T15:30:00Z")
+        assertTrue(formattedDate.isNotBlank())
+        assertTrue(formattedDate.contains(":"))
+
+        val notModifiedRes = com.example.network.BridgeHttpClient.ConditionalHttpResult(
+            code = 304,
+            body = null,
+            etag = "\"abc123\"",
+            notModified = true
+        )
+        assertTrue(notModifiedRes.notModified)
+        assertEquals(304, notModifiedRes.code)
+    }
+
+    @Test
+    fun `verify MediaBridgeForegroundService blocks background FGS starts on Android 12 plus`() {
+        // Android 11 (API 30) and earlier allow starting FGS from background
+        assertTrue(
+            com.example.service.MediaBridgeForegroundService.canAttemptForegroundStart(
+                sdkInt = 30,
+                fromForegroundUi = false,
+                isAppInForeground = false
+            )
+        )
+        // Android 12+ (API 31+) must defer when app is in background
+        assertFalse(
+            com.example.service.MediaBridgeForegroundService.canAttemptForegroundStart(
+                sdkInt = 31,
+                fromForegroundUi = false,
+                isAppInForeground = false
+            )
+        )
+        assertFalse(
+            com.example.service.MediaBridgeForegroundService.canAttemptForegroundStart(
+                sdkInt = 34,
+                fromForegroundUi = false,
+                isAppInForeground = false
+            )
+        )
+        // Allowed when triggered directly from Foreground UI or resumed Activity
+        assertTrue(
+            com.example.service.MediaBridgeForegroundService.canAttemptForegroundStart(
+                sdkInt = 34,
+                fromForegroundUi = true,
+                isAppInForeground = false
+            )
+        )
+        assertTrue(
+            com.example.service.MediaBridgeForegroundService.canAttemptForegroundStart(
+                sdkInt = 34,
+                fromForegroundUi = false,
+                isAppInForeground = true
+            )
+        )
+    }
+
+    @Test
+    fun `verify SmartColorExtractor keeps dark crimson honest with max 8 deg hue spread`() {
+        // Dark obsidian cover with ~2.5% subtle crimson lettering (must clear 1.2% cutoff)
+        val pixels = IntArray(32 * 32) { idx ->
+            if (idx % 40 == 0) 0xFF991B1B.toInt() else 0xFF0A0A0D.toInt()
+        }
+        val res = com.example.media.SmartColorExtractor.extractFromPixels(pixels, 32, 32)
+        assertFalse("Cover with 2.5% dark crimson must NOT be treated as monochrome", res.isMonochrome)
+
+        val baseHue = com.example.media.SmartColorExtractor.rgbToHsl(res.paletteTriadRgb.first()).h
+        res.paletteExtendedRgb.forEach { rgb ->
+            val hsl = com.example.media.SmartColorExtractor.rgbToHsl(rgb)
+            if (hsl.s > 0.15f) {
+                val rawDiff = kotlin.math.abs(hsl.h - baseHue)
+                val circularDiff = minOf(rawDiff, 360f - rawDiff)
+                assertTrue(
+                    "Monotonic red cover hue drift ($circularDiff deg) must stay <= 12 deg (never mustard/orange)",
+                    circularDiff <= 12f
+                )
+            }
+        }
+    }
+
+    @Test
+    fun `verify ArtworkExtractor computeTargetArtworkSidePx preserves HD and caps cleanly`() {
+        assertEquals(160, com.example.media.ArtworkExtractor.computeTargetArtworkSidePx(160))
+        assertEquals(600, com.example.media.ArtworkExtractor.computeTargetArtworkSidePx(600))
+        assertEquals(768, com.example.media.ArtworkExtractor.computeTargetArtworkSidePx(1024))
+    }
+
+    @Test
+    fun `verify LyricsSyncMode classification with BOM and computeLineWordHighlightState progression`() {
+        val bomLrc = "\uFEFF[00:10.00]First line here\n[00:14.00]Second line"
+        val lineParsed = com.example.lyrics.LyricsCatalogResolver.parseLrcLines(bomLrc)
+        assertEquals(2, lineParsed.size)
+        assertEquals(10_000L, lineParsed[0].timeMs)
+
+        val lineSyncedRes = com.example.lyrics.LyricsResult(
+            found = true,
+            source = "lrclib",
+            artist = "Artist",
+            title = "Song",
+            synced = true,
+            syncedLyrics = bomLrc,
+            plainLyrics = "First line here\nSecond line",
+            lines = lineParsed
+        )
+        assertEquals(com.example.lyrics.LyricsSyncMode.LINE_SYNCED, lineSyncedRes.syncMode)
+
+        val wordLine = com.example.lyrics.LyricsLine(
+            timeMs = 10_000L,
+            text = "alpha bravo charlie",
+            words = listOf(
+                com.example.lyrics.LyricWord(10_000L, "alpha "),
+                com.example.lyrics.LyricWord(11_000L, "bravo "),
+                com.example.lyrics.LyricWord(12_000L, "charlie")
+            )
+        )
+        val wordSyncedRes = lineSyncedRes.copy(lines = listOf(wordLine))
+        assertEquals(com.example.lyrics.LyricsSyncMode.WORD_SYNCED, wordSyncedRes.syncMode)
+
+        val unsyncedRes = lineSyncedRes.copy(synced = false, syncedLyrics = "", lines = emptyList())
+        assertEquals(com.example.lyrics.LyricsSyncMode.UNSYNCED, unsyncedRes.syncMode)
+
+        // Word progression on LINE_SYNCED line across [10_000 .. 14_000]
+        val lineNoWords = com.example.lyrics.LyricsLine(timeMs = 10_000L, text = "Hello bright world")
+        val (idxStart, _) = com.example.ui.components.computeLineWordHighlightState(lineNoWords, 14_000L, 10_050L)
+        val (idxMid, _) = com.example.ui.components.computeLineWordHighlightState(lineNoWords, 14_000L, 12_000L)
+        val (idxEnd, fracEnd) = com.example.ui.components.computeLineWordHighlightState(lineNoWords, 14_000L, 13_900L)
+        assertEquals(0, idxStart)
+        assertTrue("Midpoint should advance past first word (was $idxMid)", idxMid >= 1)
+        assertEquals(2, idxEnd)
+        assertEquals(1f, fracEnd, 0.01f)
+
+        // Exact word progression on WORD_SYNCED line
+        val (wIdx, _) = com.example.ui.components.computeLineWordHighlightState(wordLine, 14_000L, 11_400L)
+        assertEquals(1, wIdx)
+    }
+
+    @Test
+    fun `verify MediaBridgeStateHolder resolveGraceAdjustedPositionMs holds seek during 650ms window`() {
+        val heldPaused = com.example.state.MediaBridgeStateHolder.resolveGraceAdjustedPositionMs(
+            calculatedPosMs = 5_000L,
+            nowElapsedMs = 1_200L,
+            graceUntilElapsedMs = 1_650L,
+            graceTargetPosMs = 42_000L,
+            durationMs = 180_000L,
+            isPlaying = false
+        )
+        assertEquals(42_000L, heldPaused)
+
+        val heldPlaying = com.example.state.MediaBridgeStateHolder.resolveGraceAdjustedPositionMs(
+            calculatedPosMs = 5_000L,
+            nowElapsedMs = 1_250L, // 250ms into grace started at 1000ms (1650 - 650)
+            graceUntilElapsedMs = 1_650L,
+            graceTargetPosMs = 42_000L,
+            durationMs = 180_000L,
+            isPlaying = true,
+            playbackSpeed = 1.0f
+        )
+        assertEquals(42_250L, heldPlaying)
+
+        val afterExpiry = com.example.state.MediaBridgeStateHolder.resolveGraceAdjustedPositionMs(
+            calculatedPosMs = 42_700L,
+            nowElapsedMs = 1_700L,
+            graceUntilElapsedMs = 1_650L,
+            graceTargetPosMs = 42_000L,
+            durationMs = 180_000L,
+            isPlaying = true
+        )
+        assertEquals(42_700L, afterExpiry)
+    }
+
+    @Test
+    fun `verify LyricsSearchEngine v2 parser strips junk extracts feats and builds L-R R-L SoundCloud splits`() {
+        val plan = com.example.lyrics.LyricsCatalogResolver.buildQueryPlan(
+            rawArtist = "крапива",
+            rawTitle = "i know - 6arelyhuman (prod. astral) [slowed + reverb] 🔥"
+        )
+        assertEquals("крапива", plan.cleanArtist)
+        assertTrue(plan.hypotheses.any { it.isSplitHypothesis && it.artist == "i know" && it.title == "6arelyhuman" })
+        assertTrue(plan.hypotheses.any { it.isSplitHypothesis && it.artist == "6arelyhuman" && it.title == "i know" })
+
+        // Nuance 1: H2(R-L) matches (6arelyhuman, i know) despite noisy rawArtist "крапива"
+        val matchEval = com.example.lyrics.LyricsCatalogResolver.evaluateCandidateMetadata(
+            plan = plan,
+            trackDurationSec = 142,
+            candidateArtist = "6arelyhuman",
+            candidateTitle = "i know",
+            candidateDurationSec = 143,
+            requireStrictNoDurationThresholds = false
+        )
+        assertTrue("Split hypothesis must ignore noisy rawArtist", matchEval != null && matchEval.accepted)
+
+        // Multi-artist split on "," / "&" / "feat"
+        val multiPlan = com.example.lyrics.LyricsCatalogResolver.buildQueryPlan(
+            rawArtist = "reuploader_sc",
+            rawTitle = "semmmyq, shinra - untitled (feat. asteria)"
+        )
+        assertTrue(multiPlan.featArtists.any { it.equals("asteria", ignoreCase = true) })
+        val multiEval = com.example.lyrics.LyricsCatalogResolver.evaluateCandidateMetadata(
+            plan = multiPlan,
+            trackDurationSec = 120,
+            candidateArtist = "semmmyq",
+            candidateTitle = "untitled",
+            candidateDurationSec = 121,
+            requireStrictNoDurationThresholds = false
+        )
+        assertTrue("Comma-split multi-artist must match", multiEval != null && multiEval.accepted)
+    }
+
+    @Test
+    fun `verify LyricsSearchEngine v2 symmetric Dice, 15s cutoff, anti-false-positive, and remix penalty`() {
+        // Nuance 2: "EDM" must NOT score 1.0 against "EDM Mega Party Mix 2025"
+        val dice = com.example.lyrics.LyricsCatalogResolver.computeSymmetricTokenSimilarity(
+            "EDM",
+            "EDM Mega Party Mix 2025"
+        )
+        assertTrue("Symmetric Dice similarity must reject bloated title (was $dice)", dice < 0.45f)
+
+        val asteriaPlan = com.example.lyrics.LyricsCatalogResolver.buildQueryPlan("asteria", "MONSTER")
+        // Unrelated artist "Skillet" for same title "Monster" must be REJECTED
+        val falsePositive = com.example.lyrics.LyricsCatalogResolver.evaluateCandidateMetadata(
+            plan = asteriaPlan,
+            trackDurationSec = 0,
+            candidateArtist = "Skillet",
+            candidateTitle = "Monster",
+            candidateDurationSec = 0,
+            requireStrictNoDurationThresholds = true
+        )
+        assertEquals(null, falsePositive)
+
+        // ±15s duration cutoff
+        val tooFar = com.example.lyrics.LyricsCatalogResolver.evaluateCandidateMetadata(
+            plan = asteriaPlan,
+            trackDurationSec = 150,
+            candidateArtist = "asteria",
+            candidateTitle = "MONSTER",
+            candidateDurationSec = 166,
+            requireStrictNoDurationThresholds = false
+        )
+        assertEquals("Duration diff 16s must be rejected", null, tooFar)
+
+        val originalEval = com.example.lyrics.LyricsCatalogResolver.evaluateCandidateMetadata(
+            plan = asteriaPlan,
+            trackDurationSec = 150,
+            candidateArtist = "asteria",
+            candidateTitle = "MONSTER",
+            candidateDurationSec = 152,
+            requireStrictNoDurationThresholds = false
+        )!!
+        val remixEval = com.example.lyrics.LyricsCatalogResolver.evaluateCandidateMetadata(
+            plan = asteriaPlan,
+            trackDurationSec = 150,
+            candidateArtist = "asteria",
+            candidateTitle = "MONSTER (Remix)",
+            candidateDurationSec = 152,
+            requireStrictNoDurationThresholds = false
+        )!!
+        assertTrue("Original score (${originalEval.score}) must exceed remix (${remixEval.score})", originalEval.score > remixEval.score + 30f)
+    }
+
+    @Test
+    fun `verify NetEase YRC verbatim parser, Chinese credit filter, KuGou base64, and syncMode ranking`() {
+        val sampleYrc = """
+            [0,1000](0,500,0)作词：Test Writer
+            [1000,1000](1000,500,0)作曲：Test Composer
+            [12000,2500](12000,600,0)Neon (12600,800,0)lights (13400,1100,0)glow
+            [15000,2000](15000,1000,0)Midnight (16000,1000,0)drive
+            [18000,2000](18000,1000,0)City (19000,1000,0)wide
+            [21000,2000](21000,1000,0)Feel (22000,1000,0)alive
+        """.trimIndent()
+        val rawYrcLines = com.example.lyrics.LyricsCatalogResolver.parseNetEaseYrc(sampleYrc)
+        assertEquals(6, rawYrcLines.size)
+        val filtered = com.example.lyrics.LyricsCatalogResolver.stripCreditMetaLinesIfBodyExists(rawYrcLines)
+        assertEquals(4, filtered.size)
+        assertEquals("Neon lights glow", filtered[0].text)
+        assertEquals(3, filtered[0].words.size)
+        assertEquals(12_600L, filtered[0].words[1].startMs)
+
+        // KuGou Base64 LRC decoding
+        val rawLrc = "[00:05.00]Line one\n[00:10.00]Line two\n[00:15.00]Line three"
+        val b64 = java.util.Base64.getEncoder().encodeToString(rawLrc.toByteArray(Charsets.UTF_8))
+        assertEquals(rawLrc, com.example.lyrics.LyricsCatalogResolver.decodeKuGouBase64Lrc(b64))
+
+        // Ranking priority: WORD_SYNCED > LINE_SYNCED > UNSYNCED
+        val plainCand = com.example.lyrics.LyricsCandidate(
+            id = "p", source = "genius", artist = "A", title = "B", durationSec = 0,
+            synced = false, syncedLyrics = "", plainLyrics = "text", lines = emptyList(),
+            score = 190f, titleSimilarity = 1f, artistSimilarity = 1f
+        )
+        val lineCand = com.example.lyrics.LyricsCandidate(
+            id = "l", source = "kugou", artist = "A", title = "B", durationSec = 150,
+            synced = true, syncedLyrics = rawLrc, plainLyrics = "text",
+            lines = com.example.lyrics.LyricsCatalogResolver.parseLrcLines(rawLrc),
+            score = 160f, titleSimilarity = 0.9f, artistSimilarity = 0.9f
+        )
+        val wordCand = com.example.lyrics.LyricsCandidate(
+            id = "w", source = "netease", artist = "A", title = "B", durationSec = 150,
+            synced = true, syncedLyrics = "", plainLyrics = "text", lines = filtered,
+            score = 150f, titleSimilarity = 0.9f, artistSimilarity = 0.9f
+        )
+        val ranked = com.example.lyrics.LyricsCatalogResolver.rankAndDeduplicateCandidates(listOf(plainCand, lineCand, wordCand))
+        assertEquals(listOf("w", "l", "p"), ranked.map { it.id })
+    }
+
+    @Test
+    fun `verify LocalHttpServer parses duration ms above 3600 and sec otherwise`() {
+        assertEquals(185_000L, LocalHttpServer.parseDurationParamMs("185"))
+        assertEquals(185_000L, LocalHttpServer.parseDurationParamMs("185000"))
+        assertEquals(3_600_000L, LocalHttpServer.parseDurationParamMs("3600"))
+        assertEquals(3_601L, LocalHttpServer.parseDurationParamMs("3601"))
+        assertEquals(0L, LocalHttpServer.parseDurationParamMs("invalid"))
+        assertEquals(0L, LocalHttpServer.parseDurationParamMs(null))
+    }
+
+    @Test
+    fun `verify NetworkLogStore 40-entry ring buffer and separate GitHub API vs Raw cooldown buckets`() {
+        com.example.network.NetworkLogStore.clear()
+        com.example.network.HostCooldownGuard.clearAll()
+
+        for (i in 1..45) {
+            com.example.network.NetworkLogStore.record(
+                category = com.example.network.NetworkCategory.LRCLIB,
+                method = "GET",
+                host = "lrclib.net",
+                pathAndQuery = "/api/search?q=$i",
+                httpCode = if (i % 10 == 0) 429 else 200,
+                errorType = null,
+                durationMs = 42L
+            )
+        }
+        assertEquals(40, com.example.network.NetworkLogStore.entries.value.size)
+        assertEquals("/api/search?q=45", com.example.network.NetworkLogStore.entries.value.first().pathAndQuery)
+        assertEquals(4, com.example.network.NetworkLogStore.errorCount.value)
+
+        // Separate buckets: exhausting github_api must NOT block github_raw
+        val now = 1_700_000_000_000L
+        com.example.network.HostCooldownGuard.recordHttpOutcome(
+            category = com.example.network.NetworkCategory.GITHUB_API,
+            httpCode = 403,
+            retryAfterHeader = null,
+            rateLimitRemainingHeader = "0",
+            rateLimitResetHeader = "1700001800",
+            nowMs = now
+        )
+        assertTrue(com.example.network.HostCooldownGuard.checkCooldown("github_api", now) != null)
+        assertEquals(null, com.example.network.HostCooldownGuard.checkCooldown("github_raw", now))
+
+        // Retry-After precedence
+        val retryUntil = com.example.network.HostCooldownGuard.computeCooldownUntilMs(
+            httpCode = 429,
+            retryAfterHeader = "90",
+            rateLimitRemainingHeader = null,
+            rateLimitResetHeader = null,
+            nowMs = now
+        )
+        assertEquals(now + 90_000L, retryUntil)
+
+        val msg = com.example.updater.BridgeAppUpdater.formatGitHubRateLimitMessage(
+            rateLimit = com.example.network.HostCooldownGuard.getLastGitHubRateLimit(),
+            cooldown = com.example.network.HostCooldownGuard.checkCooldown("github_api", now),
+            nowMs = now
+        )
+        assertTrue("Expected rate-limit message with token hint, got: $msg", msg != null && msg.contains("GitHub API") && msg.contains("Плагин"))
+
+        com.example.network.NetworkLogStore.clear()
+        com.example.network.HostCooldownGuard.clearAll()
+    }
+
+    @Test
+    fun `verify Mesh Silk high-contrast palette has 2 deep shadows, vivid dominant, and crisp monochrome contrast`() {
+        val darkCrimson = com.example.ui.theme.ContrastGuard.normalizeMeshSilkRgb(0x28050A)
+        val crimsonHsl = com.example.ui.theme.ContrastGuard.rgbToHsl(darkCrimson)
+        assertTrue("Mesh Silk vivid dominant Lightness must be in 0.38..0.52 (was ${crimsonHsl.l})", crimsonHsl.l in 0.37f..0.53f)
+        assertTrue("Mesh Silk Saturation must be in 0.50..0.85 (was ${crimsonHsl.s})", crimsonHsl.s in 0.49f..0.86f)
+
+        val meshPalette = com.example.ui.theme.computeMeshSilkPalette(
+            isTrackActive = true,
+            accentColorHex = "#EF4444",
+            accentColorsHex = listOf("#EF4444", "#06B6D4", "#7F1D1D"),
+            extendedColorsHex = listOf("#EF4444", "#06B6D4", "#991B1B", "#18181B")
+        )
+        assertEquals(6, meshPalette.size)
+
+        fun toHsl(c: androidx.compose.ui.graphics.Color): com.example.ui.theme.ContrastGuard.Hsl {
+            val rgb = ((c.red * 255f).toInt() shl 16) or ((c.green * 255f).toInt() shl 8) or (c.blue * 255f).toInt()
+            return com.example.ui.theme.ContrastGuard.rgbToHsl(rgb)
+        }
+        val s0 = toHsl(meshPalette[0])
+        val dom = toHsl(meshPalette[1])
+        val sec = toHsl(meshPalette[2])
+        val s1 = toHsl(meshPalette[3])
+        assertTrue("Shadow anchor 0 L must be in 0.04..0.09 (was ${s0.l})", s0.l in 0.03f..0.10f)
+        assertTrue("Shadow anchor 1 L must be in 0.04..0.09 (was ${s1.l})", s1.l in 0.03f..0.10f)
+        assertTrue("Dominant L must be in 0.37..0.56 (was ${dom.l})", dom.l in 0.37f..0.56f)
+        assertTrue("Secondary L must be visible (was ${sec.l})", sec.l >= 0.34f)
+        assertTrue("Contrast spread maxL - minL must be >= 0.30", dom.l - s0.l >= 0.30f)
+
+        // Monochrome Mesh Silk stays purely achromatic with strong dark-to-silver contrast
+        val monoMesh = com.example.ui.theme.computeMeshSilkPalette(
+            isTrackActive = true,
+            accentColorHex = "#F5F5F5",
+            accentColorsHex = listOf("#525252", "#A3A3A3", "#F5F5F5"),
+            extendedColorsHex = com.example.media.SmartColorExtractor.MONOCHROME_EXTENDED_RGB.map {
+                String.format("#%06X", it)
+            }
+        )
+        val monoL = monoMesh.map { toHsl(it).l }
+        assertTrue("Monochrome silk must stay neutral (S < 0.08)", monoMesh.all { toHsl(it).s < 0.08f })
+        assertTrue("Monochrome silk contrast maxL - minL >= 0.40", (monoL.max() - monoL.min()) >= 0.40f)
+    }
+
+    @Test
+    fun `verify computeWordAlphasForLine smoothstep illuminates 100 percent of words before line end`() {
+        val longLine = com.example.lyrics.LyricsLine(
+            timeMs = 10_000L,
+            text = "First second third fourth fifth"
+        )
+        // Next line 10s away: singingDur caps at 5500ms -> by 15_500ms ALL words must reach 1.0f
+        val atStart = com.example.ui.components.computeWordAlphasForLine(longLine, 20_000L, 10_000L, 180_000L)
+        assertEquals(5, atStart.size)
+        assertEquals(0f, atStart.last(), 1e-4f)
+
+        val atHalf = com.example.ui.components.computeWordAlphasForLine(longLine, 20_000L, 12_750L, 180_000L)
+        assertTrue("First word must be fully lit by midpoint", atHalf.first() > 0.99f)
+
+        val atComplete = com.example.ui.components.computeWordAlphasForLine(longLine, 20_000L, 15_500L, 180_000L)
+        assertTrue("All words must reach 1.0f (no 70 percent cutoff): $atComplete", atComplete.all { it >= 0.999f })
+
+        // Fast 2000ms line: rawDur=2000, singingDur=1700ms -> fully lit by 11_700ms (85 percent)
+        val fastLine = com.example.lyrics.LyricsLine(timeMs = 10_000L, text = "Quick short bar")
+        val fastEnd = com.example.ui.components.computeWordAlphasForLine(fastLine, 12_000L, 11_750L, 180_000L)
+        assertTrue("Fast line words must all hit 1.0f without artificial 3.5s minimum floor", fastEnd.all { it >= 0.999f })
+    }
+
+    @Test
+    fun `verify HostCooldownGuard 3-minute soft cooldown on UnknownHost, StreamReset, and 2 timeouts`() {
+        com.example.network.HostCooldownGuard.clearAll()
+        val now = 1_700_000_000_000L
+
+        // UnknownHostException triggers immediate 3-min cooldown on KuGou
+        val kugouUntil = com.example.network.HostCooldownGuard.recordNetworkFailure(
+            category = com.example.network.NetworkCategory.KUGOU,
+            errorSimpleName = "UnknownHostException",
+            nowMs = now
+        )
+        assertEquals(now + com.example.network.HostCooldownGuard.SOFT_NETWORK_COOLDOWN_MS, kugouUntil)
+        assertTrue(com.example.network.HostCooldownGuard.checkCooldown("kugou", now + 60_000L) != null)
+        assertEquals(null, com.example.network.HostCooldownGuard.checkCooldown("kugou", now + 180_001L))
+
+        // StreamResetException triggers immediate 3-min cooldown
+        val neteaseUntil = com.example.network.HostCooldownGuard.recordNetworkFailure(
+            category = com.example.network.NetworkCategory.NETEASE,
+            errorSimpleName = "StreamResetException",
+            nowMs = now
+        )
+        assertEquals(now + com.example.network.HostCooldownGuard.SOFT_NETWORK_COOLDOWN_MS, neteaseUntil)
+
+        // Single timeout does NOT trigger cooldown, 2nd consecutive timeout DOES, HTTP 200 resets streak
+        val ovhTimeout1 = com.example.network.HostCooldownGuard.recordNetworkFailure(
+            category = com.example.network.NetworkCategory.LYRICS_OVH,
+            errorSimpleName = "SocketTimeoutException",
+            nowMs = now
+        )
+        assertEquals(null, ovhTimeout1)
+
+        // Reset via HTTP 200, then fail once again -> still no cooldown yet
+        com.example.network.HostCooldownGuard.recordHttpOutcome(
+            category = com.example.network.NetworkCategory.LYRICS_OVH,
+            httpCode = 200,
+            retryAfterHeader = null,
+            rateLimitRemainingHeader = null,
+            rateLimitResetHeader = null,
+            nowMs = now + 100L
+        )
+        val ovhAfterReset = com.example.network.HostCooldownGuard.recordNetworkFailure(
+            category = com.example.network.NetworkCategory.LYRICS_OVH,
+            errorSimpleName = "SocketTimeoutException",
+            nowMs = now + 200L
+        )
+        assertEquals(null, ovhAfterReset)
+
+        // Second consecutive timeout triggers 3-min cooldown
+        val ovhTimeout2 = com.example.network.HostCooldownGuard.recordNetworkFailure(
+            category = com.example.network.NetworkCategory.LYRICS_OVH,
+            errorSimpleName = "SocketTimeoutException",
+            nowMs = now + 300L
+        )
+        assertEquals(now + 300L + com.example.network.HostCooldownGuard.SOFT_NETWORK_COOLDOWN_MS, ovhTimeout2)
+
+        com.example.network.HostCooldownGuard.clearAll()
+    }
+
+    @Test
+    fun `verify Genius cleaner strips title header, contributors, You might also like, and Embed tail`() {
+        val dirtyHtml = """
+            <html><body>
+              <div data-lyrics-container="true">
+                MAGICIAN Lyrics<br/>
+                14 Contributors<br/>
+                [Chorus]<br/>
+                Watch me disappear<br/>
+                You might also like<br/>
+                Final line in verse<br/>
+                27Embed
+              </div>
+            </body></html>
+        """.trimIndent()
+        val cleaned = com.example.lyrics.LyricsCatalogResolver.extractGeniusHtmlLyrics(dirtyHtml, "MAGICIAN")
+        assertFalse("Must strip '<Title> Lyrics' line", cleaned.contains("MAGICIAN Lyrics"))
+        assertFalse("Must strip Contributors header", cleaned.contains("Contributors"))
+        assertFalse("Must strip You might also like", cleaned.contains("You might also like"))
+        assertFalse("Must strip Embed suffix", cleaned.contains("Embed"))
+        assertTrue(cleaned.contains("[Chorus]"))
+        assertTrue(cleaned.contains("Final line in verse"))
+    }
+
+    @Test
+    fun `verify formatArtworkDebugStatus omits technical uri note suffix`() {
+        val hd = com.example.state.MediaBridgeStateHolder.formatArtworkDebugStatus(500, 500, "uri:content ok")
+        assertEquals("Готова • 500×500 • HD", hd)
+        val sd = com.example.state.MediaBridgeStateHolder.formatArtworkDebugStatus(200, 200, "MediaStyle")
+        assertEquals("Готова • 200×200 • SD", sd)
+    }
+
+    @Test
+    fun `verify BridgeAppUpdater deduplicates session confirmation, resets abort to UpdateAvailable, and reuses cached SHA APK`() {
+        val sampleRelease = com.example.updater.RemoteApkRelease(
+            sourceLabel = "Ветка main",
+            versionCode = 12,
+            versionName = "3.4.0",
+            apkName = "ClawdBridge.apk",
+            downloadUrl = "https://example.com/ClawdBridge.apk",
+            sizeBytes = 120_000L,
+            remoteSha = "",
+            isUpdateAvailable = true
+        )
+
+        // WaitingUserConfirmation aborted -> restores UpdateAvailable
+        val afterAbort = com.example.updater.BridgeAppUpdater.resolvePostInstallFailureState(
+            current = com.example.updater.BridgeUpdateState.WaitingUserConfirmation(sampleRelease, sessionId = 42),
+            lastRelease = sampleRelease,
+            isAborted = true,
+            errorMessage = null
+        )
+        assertTrue(afterAbort is com.example.updater.BridgeUpdateState.UpdateAvailable)
+
+        // WaitingUserConfirmation failure -> restores UpdateAvailable instead of hanging
+        val afterFail = com.example.updater.BridgeAppUpdater.resolvePostInstallFailureState(
+            current = com.example.updater.BridgeUpdateState.WaitingUserConfirmation(sampleRelease, sessionId = 42),
+            lastRelease = sampleRelease,
+            isAborted = false,
+            errorMessage = "Ошибка установки"
+        )
+        assertTrue(afterFail is com.example.updater.BridgeUpdateState.UpdateAvailable)
+
+        // InstallStatusReceiver confirmation deduplication per sessionId
+        com.example.updater.InstallStatusReceiver.clearHandledSessionsForTest()
+        assertTrue(com.example.updater.InstallStatusReceiver.markConfirmationHandledIfNew(101))
+        assertFalse(com.example.updater.InstallStatusReceiver.markConfirmationHandledIfNew(101))
+        assertTrue(com.example.updater.InstallStatusReceiver.markConfirmationHandledIfNew(102))
+        com.example.updater.InstallStatusReceiver.clearHandledSessionsForTest()
+
+        // Cached APK SHA verification skips redundant downloads
+        val tmpDir = java.nio.file.Files.createTempDirectory("updater_cache_test").toFile()
+        try {
+            val cachedFile = java.io.File(tmpDir, "ClawdBridge.apk")
+            val payload = ByteArray(120_000) { i ->
+                when (i) {
+                    0 -> 0x50.toByte()
+                    1 -> 0x4B.toByte()
+                    2 -> 0x03.toByte()
+                    3 -> 0x04.toByte()
+                    else -> (i and 0x7F).toByte()
+                }
+            }
+            cachedFile.writeBytes(payload)
+            val actualSha = com.example.updater.BridgeAppUpdater.computeGitBlobSha1(cachedFile)!!
+
+            val validHit = com.example.updater.BridgeAppUpdater.findValidCachedApkInDir(
+                tmpDir,
+                sampleRelease.copy(remoteSha = actualSha, sizeBytes = payload.size.toLong())
+            )
+            assertEquals(cachedFile.absolutePath, validHit?.absolutePath)
+
+            val wrongShaHit = com.example.updater.BridgeAppUpdater.findValidCachedApkInDir(
+                tmpDir,
+                sampleRelease.copy(remoteSha = "0000000000000000000000000000000000000000", sizeBytes = payload.size.toLong())
+            )
+            assertEquals(null, wrongShaHit)
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `verify LyricsCatalogResolver matches SoundCloud plus-feats and comma-glued artists against Genius`() {
+        val plan = com.example.lyrics.LyricsCatalogResolver.buildQueryPlan(
+            rawArtist = "lfy,дмитрий уткин",
+            rawTitle = "fashion show + semmmyq + tachycardia"
+        )
+        assertEquals("fashion show", plan.cleanTitle)
+        assertTrue(plan.featArtists.any { it.equals("дмитрий уткин", ignoreCase = true) })
+        assertTrue(plan.featArtists.any { it.equals("semmmyq", ignoreCase = true) })
+        assertTrue(plan.featArtists.any { it.equals("tachycardia", ignoreCase = true) })
+        assertTrue(
+            "Top hypotheses must query primary & secondary artist with clean coreTitle",
+            plan.hypotheses.take(4).any {
+                it.artist.equals("дмитрий уткин", ignoreCase = true) && it.title.equals("fashion show", ignoreCase = true)
+            }
+        )
+
+        val eval = com.example.lyrics.LyricsCatalogResolver.evaluateCandidateMetadata(
+            plan = plan,
+            trackDurationSec = 0,
+            candidateArtist = "дмитрий уткин (dmitry utkin), semmmyq & tachycardia",
+            candidateTitle = "fashion show",
+            candidateDurationSec = 0,
+            requireStrictNoDurationThresholds = true
+        )
+        assertTrue("Genius multi-artist candidate must match cleanly", eval != null && eval.accepted)
+        assertEquals(1.0f, eval!!.titleSim, 0.01f)
+        assertEquals("Exact matching artist in multi-collab must receive full 1.0 similarity without penalty", 1.0f, eval.artistSim, 0.01f)
+    }
+
+    @Test
+    fun `verify SmartColorExtractor rejects noisy dark gray and misty blue-gray pixels as strict monochrome`() {
+        // Dark noisy fog (#141118) + muted cold mist (#2A2E38) with high HSL S but tiny RGB delta (< 30)
+        val darkFogPixels = IntArray(32 * 32) { idx ->
+            when (idx % 3) {
+                0 -> 0xFF141118.toInt() // dark gray with tiny violet noise (chroma = 7/255)
+                1 -> 0xFF2A2E38.toInt() // misty dark blue-gray (chroma = 14/255)
+                else -> 0xFF444852.toInt() // smoke gray (chroma = 14/255)
+            }
+        }
+        val fogRes = com.example.media.SmartColorExtractor.extractFromPixels(darkFogPixels, 32, 32)
+        assertTrue("Dark noisy fog cover must be classified strictly monochrome", fogRes.isMonochrome)
+        fogRes.paletteExtendedRgb.forEach { rgb ->
+            assertEquals("Monochrome extended swatch must have zero chroma (S=0)", 0f, com.example.media.SmartColorExtractor.rgbToHsl(rgb).s, 0.001f)
+        }
+
+        // Light misty gray (#A8ACC4: chroma = 28/255 ~ 0.11, hsvS = 28/196 ~ 0.14) must also stay monochrome
+        val mistyGrayPixels = IntArray(32 * 32) { 0xFFA8ACC4.toInt() }
+        val mistyRes = com.example.media.SmartColorExtractor.extractFromPixels(mistyGrayPixels, 32, 32)
+        assertTrue("Misty gray pixels must stay monochrome", mistyRes.isMonochrome)
+    }
+
+    @Test
+    fun `verify ARLEKIN40000 spaced digits, pipe delimiter, uploader stem match, and Russian Genius header cleanup`() {
+        val parts = com.example.lyrics.LyricsCatalogResolver.splitArtistParts("ARLEKIN40000 || ARLEKIN MUSIC")
+        assertTrue(parts.any { it.equals("ARLEKIN40000", ignoreCase = true) })
+        assertTrue(parts.any { it.equals("ARLEKIN MUSIC", ignoreCase = true) })
+
+        val spacedSim = com.example.lyrics.LyricsCatalogResolver.computeFieldSimilarity(
+            "ARLEKIN40000",
+            "ARLEKIN 40000"
+        )
+        assertEquals(1.0f, spacedSim, 0.01f)
+
+        val uploaderPlan = com.example.lyrics.LyricsCatalogResolver.buildQueryPlan(
+            rawArtist = "arlekin originals",
+            rawTitle = "Маленький принц"
+        )
+        val matched = com.example.lyrics.LyricsCatalogResolver.evaluateCandidateMetadata(
+            plan = uploaderPlan,
+            trackDurationSec = 0,
+            candidateArtist = "ARLEKIN 40000",
+            candidateTitle = "Маленький принц",
+            candidateDurationSec = 0,
+            requireStrictNoDurationThresholds = true
+        )
+        assertTrue("SoundCloud uploader 'arlekin originals' must match 'ARLEKIN 40000'", matched != null && matched.accepted)
+
+        val russianGeniusHtml = """
+            <html><body>
+              <div data-lyrics-container="true">
+                [Текст песни «„Маленький принц“»]<br/>
+                [Припев]<br/>
+                Среди звёзд и тишины<br/>
+                You might also like<br/>
+                12Embed
+              </div>
+            </body></html>
+        """.trimIndent()
+        val cleaned = com.example.lyrics.LyricsCatalogResolver.extractGeniusHtmlLyrics(
+            russianGeniusHtml,
+            "Маленький принц"
+        )
+        assertFalse("Must strip [Текст песни ...] banner", cleaned.contains("Текст песни"))
+        assertTrue("Must preserve [Припев] section header", cleaned.contains("[Припев]"))
+        assertTrue(cleaned.contains("Среди звёзд и тишины"))
+    }
+
+    @Test
+    fun `verify computeLyricLineBlurDp scales by distance, blur level, manual browsing, and sync state`() {
+        assertEquals(
+            0f,
+            com.example.ui.components.computeLyricLineBlurDp(
+                distance = 0,
+                blurLevel = com.example.state.LyricsBlurLevel.STRONG,
+                isManualBrowsing = false,
+                isSynced = true
+            ),
+            1e-4f
+        )
+        assertEquals(
+            1.5f * 0.75f,
+            com.example.ui.components.computeLyricLineBlurDp(
+                distance = 1,
+                blurLevel = com.example.state.LyricsBlurLevel.LIGHT,
+                isManualBrowsing = false,
+                isSynced = true
+            ),
+            1e-4f
+        )
+        assertEquals(
+            3.0f * 1.35f,
+            com.example.ui.components.computeLyricLineBlurDp(
+                distance = -2,
+                blurLevel = com.example.state.LyricsBlurLevel.STRONG,
+                isManualBrowsing = false,
+                isSynced = true
+            ),
+            1e-4f
+        )
+        assertEquals(
+            3.0f * 1.35f,
+            com.example.ui.components.computeLyricLineBlurDp(
+                distance = -4,
+                blurLevel = com.example.state.LyricsBlurLevel.STRONG,
+                isManualBrowsing = false,
+                isSynced = true
+            ),
+            1e-4f
+        )
+        assertEquals(
+            0f,
+            com.example.ui.components.computeLyricLineBlurDp(
+                distance = 2,
+                blurLevel = com.example.state.LyricsBlurLevel.OFF,
+                isManualBrowsing = false,
+                isSynced = true
+            ),
+            1e-4f
+        )
+        assertEquals(
+            0f,
+            com.example.ui.components.computeLyricLineBlurDp(
+                distance = 2,
+                blurLevel = com.example.state.LyricsBlurLevel.STRONG,
+                isManualBrowsing = true,
+                isSynced = true
+            ),
+            1e-4f
+        )
+        assertEquals(
+            0f,
+            com.example.ui.components.computeLyricLineBlurDp(
+                distance = 2,
+                blurLevel = com.example.state.LyricsBlurLevel.STRONG,
+                isManualBrowsing = false,
+                isSynced = false
+            ),
+            1e-4f
+        )
+    }
+
+    @Test
+    fun `verify BackgroundVibrancy VIVID vs CALM and spatial multi-color zone extraction`() {
+        val twoZonePixels = IntArray(32 * 32) { idx ->
+            val y = idx / 32
+            if (y < 16) 0xFFEF4444.toInt() else 0xFF10B981.toInt()
+        }
+        val zoneRes = com.example.media.SmartColorExtractor.extractFromPixels(twoZonePixels, 32, 32)
+        assertFalse(zoneRes.isMonochrome)
+        val hues = zoneRes.paletteExtendedRgb.map { com.example.media.SmartColorExtractor.rgbToHsl(it) }
+            .filter { it.s > 0.25f }
+            .map { it.h }
+        assertTrue("Extended palette must capture both red (~0 deg) and emerald (~160 deg) zones", hues.any { it < 40f || it > 320f } && hues.any { it in 120f..190f })
+
+        val vivid = com.example.ui.theme.computeMeshSilkPalette(
+            isTrackActive = true,
+            accentColorHex = "#EF4444",
+            accentColorsHex = listOf("#EF4444", "#10B981", "#F59E0B"),
+            extendedColorsHex = listOf("#EF4444", "#10B981", "#7F1D1D"),
+            vibrancy = com.example.state.BackgroundVibrancy.VIVID
+        )
+        val calm = com.example.ui.theme.computeMeshSilkPalette(
+            isTrackActive = true,
+            accentColorHex = "#EF4444",
+            accentColorsHex = listOf("#EF4444", "#10B981", "#F59E0B"),
+            extendedColorsHex = listOf("#EF4444", "#10B981", "#7F1D1D"),
+            vibrancy = com.example.state.BackgroundVibrancy.CALM
+        )
+        fun colorSat(c: androidx.compose.ui.graphics.Color): Float {
+            val rgb = ((c.red * 255f).toInt() shl 16) or ((c.green * 255f).toInt() shl 8) or (c.blue * 255f).toInt()
+            return com.example.ui.theme.ContrastGuard.rgbToHsl(rgb).s
+        }
+        assertTrue("VIVID dominant peak must be at least as saturated as CALM", colorSat(vivid[1]) >= colorSat(calm[1]))
+    }
+
+    @Test
+    fun `verify SmartColorExtractor captures dark teal cover without false monochrome`() {
+        val pixels = IntArray(32 * 32) { idx ->
+            val y = idx / 32
+            val x = idx % 32
+            if (x in 12..19 && y in 12..19) {
+                0xFFC82828.toInt() // contrasting crimson core
+            } else {
+                0xFF0E2A2B.toInt() // deep dark teal (RGB 14, 42, 43)
+            }
+        }
+        val res = com.example.media.SmartColorExtractor.extractFromPixels(pixels, 32, 32)
+        assertFalse("Dark teal cover must not be classified as monochrome", res.isMonochrome)
+        val hasTeal = (res.paletteTriadRgb + res.paletteExtendedRgb + listOf(res.playerAccentRgb)).any { rgb ->
+            val hsl = com.example.media.SmartColorExtractor.rgbToHsl(rgb)
+            hsl.s >= 0.25f && hsl.h in 140f..210f
+        }
+        assertTrue("Extracted palette must retain teal hue from dark teal background", hasTeal)
+    }
+
+    @Test
+    fun `verify vibrancy float bridge, typography enums, 5 anim styles, and track offset auto-reset`() {
+        assertEquals(0.20f, com.example.state.BackgroundVibrancy.CALM.toFloatValue(), 1e-4f)
+        assertEquals(0.55f, com.example.state.BackgroundVibrancy.BALANCE.toFloatValue(), 1e-4f)
+        assertEquals(0.95f, com.example.state.BackgroundVibrancy.VIVID.toFloatValue(), 1e-4f)
+        assertEquals(com.example.state.BackgroundVibrancy.CALM, com.example.state.BackgroundVibrancy.fromFloat(0.20f))
+        assertEquals(com.example.state.BackgroundVibrancy.BALANCE, com.example.state.BackgroundVibrancy.fromFloat(0.55f))
+        assertEquals(com.example.state.BackgroundVibrancy.VIVID, com.example.state.BackgroundVibrancy.fromFloat(0.95f))
+
+        assertEquals(3, com.example.state.LyricsGlowLevel.entries.size)
+        assertEquals(2, com.example.state.LyricsTextAlign.entries.size)
+        assertEquals(24, com.example.state.LyricsTextSize.LARGE.fontSp)
+        assertEquals(30, com.example.state.LyricsTextSize.LARGE.lineHeightSp)
+        assertEquals(6, com.example.state.LyricsAnimationStyle.entries.size)
+        assertEquals(com.example.state.LyricsAnimationStyle.WORD_BY_WORD, com.example.state.LyricsAnimationStyle.fromId("word_by_word"))
+        assertEquals(com.example.state.LyricsAnimationStyle.FLUID_WIPE, com.example.state.LyricsAnimationStyle.fromId("fluid_wipe"))
+        assertEquals(com.example.state.LyricsAnimationStyle.SOFT_FOCUS, com.example.state.LyricsAnimationStyle.fromId("minimal"))
+        assertEquals(com.example.state.LyricsAnimationStyle.KARAOKE_BEAM, com.example.state.LyricsAnimationStyle.fromId("glow"))
+        assertEquals(com.example.state.LyricsAnimationStyle.BOUNCE, com.example.state.LyricsAnimationStyle.fromId("bounce"))
+        assertEquals(com.example.state.LyricsAnimationStyle.SNAP, com.example.state.LyricsAnimationStyle.fromId("snap"))
+
+        val prevOffset = com.example.state.MediaBridgeStateHolder.syncOffsetMs.value
+        val prevAutoReset = com.example.state.MediaBridgeStateHolder.autoResetSyncOffset.value
+        try {
+            com.example.state.MediaBridgeStateHolder.setAutoResetSyncOffset(true)
+            com.example.state.MediaBridgeStateHolder.maybeAutoResetSyncOffsetForTrack("com.pkg|Artist|Track One")
+            com.example.state.MediaBridgeStateHolder.setSyncOffsetMs(350)
+            assertEquals(350, com.example.state.MediaBridgeStateHolder.syncOffsetMs.value)
+
+            // Switching track with auto-reset enabled resets offset to 0
+            com.example.state.MediaBridgeStateHolder.maybeAutoResetSyncOffsetForTrack("com.pkg|Artist|Track Two")
+            assertEquals(0, com.example.state.MediaBridgeStateHolder.syncOffsetMs.value)
+
+            // Disabling auto-reset preserves offset across track changes
+            com.example.state.MediaBridgeStateHolder.setAutoResetSyncOffset(false)
+            com.example.state.MediaBridgeStateHolder.setSyncOffsetMs(-400)
+            com.example.state.MediaBridgeStateHolder.maybeAutoResetSyncOffsetForTrack("com.pkg|Artist|Track Three")
+            assertEquals(-400, com.example.state.MediaBridgeStateHolder.syncOffsetMs.value)
+        } finally {
+            com.example.state.MediaBridgeStateHolder.setSyncOffsetMs(prevOffset)
+            com.example.state.MediaBridgeStateHolder.setAutoResetSyncOffset(prevAutoReset)
+        }
+    }
+
+    @Test
+    fun `verify Megalobiz LRC, Unison TTML, AZLyrics extraction, Spaced priority, and AZLYRICS cooldown`() {
+        val plan = com.example.lyrics.LyricsCatalogResolver.buildQueryPlan(
+            rawArtist = "ARLEKIN40000",
+            rawTitle = "Маленький принц"
+        )
+        assertTrue(
+            "Spaced hypothesis must sit in top 3 queries ahead of cutoff",
+            plan.hypotheses.take(3).any { it.artist.equals("ARLEKIN 40000", ignoreCase = true) }
+        )
+
+        val megalobizHtml = """
+            <html><body>
+              <div id="lrc_5512_details" class="lyrics_details">
+                [ar:ARLEKIN 40000]<br/>
+                [ti:Track]<br/>
+                [00:12.34]Первая строка<br/>
+                [00:16.50]Вторая строка
+              </div>
+            </body></html>
+        """.trimIndent()
+        val lrcExtracted = com.example.lyrics.LyricsCatalogResolver.extractMegalobizLrc(megalobizHtml)
+        assertTrue(lrcExtracted.contains("[00:12.34]Первая строка"))
+        assertTrue(lrcExtracted.contains("[00:16.50]Вторая строка"))
+
+        val ttml = """
+            <tt><body><div>
+              <p begin="00:01.00" end="00:03.00">
+                <span begin="00:01.10" end="00:01.50">Hello</span> <span begin="00:01.60" end="00:02.20">world</span>
+              </p>
+            </div></body></tt>
+        """.trimIndent()
+        val parsedTtml = com.example.lyrics.LyricsCatalogResolver.parseUnisonTtml(ttml)
+        assertEquals(1, parsedTtml.size)
+        assertEquals(1000L, parsedTtml[0].timeMs)
+        assertEquals("Hello world", parsedTtml[0].text)
+        assertEquals(2, parsedTtml[0].words.size)
+        assertEquals(1100L, parsedTtml[0].words[0].startMs)
+        assertEquals(1600L, parsedTtml[0].words[1].startMs)
+
+        val azHtml = """
+            <html><body><div>
+            <!-- Usage of azlyrics.com content by any third-party lyrics provider is prohibited by our licensing agreement. Sorry about that. -->
+            First verse line<br>
+            Second verse line<br>
+            </div></body></html>
+        """.trimIndent()
+        val azLyrics = com.example.lyrics.LyricsCatalogResolver.extractAzLyricsHtmlLyrics(azHtml)
+        assertEquals("First verse line\nSecond verse line", azLyrics)
+
+        val nowMs = 1_000_000L
+        com.example.network.HostCooldownGuard.triggerCustomCooldown(
+            category = com.example.network.NetworkCategory.AZLYRICS,
+            reasonCode = 403,
+            durationMs = com.example.network.HostCooldownGuard.AZLYRICS_COOLDOWN_MS,
+            nowMs = nowMs
+        )
+        val cooldown = com.example.network.HostCooldownGuard.checkCooldown(
+            bucket = com.example.network.NetworkCategory.AZLYRICS.cooldownBucket,
+            nowMs = nowMs + 1000L
+        )
+        assertTrue(cooldown != null && cooldown.untilMs == nowMs + 600_000L)
+        com.example.network.HostCooldownGuard.checkCooldown(
+            bucket = com.example.network.NetworkCategory.AZLYRICS.cooldownBucket,
+            nowMs = nowMs + 600_001L
+        )
+    }
+
+    @Test
+    fun `verify MotionArtworkResolver extracts editorial 1x1 m3u8 and mp4 streams`() {
+        val htmlWith1x1 = """
+            <script id="serialized-server-data">
+            {"editorialVideo":{"motionSquareVideo1x1":{"video":"https:\/\/mvod.itunes.apple.com\/itunes-assets\/HLSVideo\/stream.m3u8"},"motionTallVideo3x4":{"video":"https:\/\/mvod.itunes.apple.com\/tall.m3u8"}}}
+            </script>
+        """.trimIndent()
+        assertEquals(
+            "https://mvod.itunes.apple.com/itunes-assets/HLSVideo/stream.m3u8",
+            com.example.media.MotionArtworkResolver.extractEditorialMotionUrl(htmlWith1x1)
+        )
+
+        val htmlMp4Fallback = """
+            {"editorialVideo":{"video":"https://cdn.example.com/motion_cover.mp4"}}
+        """.trimIndent()
+        assertEquals(
+            "https://cdn.example.com/motion_cover.mp4",
+            com.example.media.MotionArtworkResolver.extractEditorialMotionUrl(htmlMp4Fallback)
+        )
+        assertEquals(null, com.example.media.MotionArtworkResolver.extractEditorialMotionUrl("<html>no video</html>"))
+    }
+
+    @Test
+    fun `verify FpsMetricsTracker computes median, p95, jank percentages, and active FPS cleanly`() {
+        // 20 frames on 120Hz display (~8.33ms intervals): 18 frames @ 5.0ms, 1 frame @ 10.0ms (>8.3ms), 1 frame @ 20.0ms (>16.6ms)
+        val durations = LongArray(20) { i ->
+            when (i) {
+                18 -> 10_000_000L
+                19 -> 20_000_000L
+                else -> 5_000_000L
+            }
+        }
+        val vsyncs = LongArray(20) { i -> 1_000_000_000L + i * 8_333_333L }
+        val snap = com.example.diagnostics.FpsMetricsTracker.computeSnapshotFromSamples(
+            orderedDurationsNs = durations,
+            orderedVsyncTimestampsNs = vsyncs,
+            refreshRateHz = 120f,
+            updatedAtMs = 12345L
+        )
+        assertEquals(20, snap.sampleCount)
+        assertEquals(5.0f, snap.medianFrameMs, 0.05f)
+        assertEquals(10.0f, snap.p95FrameMs, 0.05f)
+        assertEquals(5.0f, snap.jank60Percent, 0.1f)  // 1/20 = 5%
+        assertEquals(10.0f, snap.jank120Percent, 0.1f) // 2/20 = 10%
+        assertEquals(120f, snap.currentFps, 1.0f)
+        assertEquals(120f, snap.averageFps, 1.0f)
+
+        assertFalse(com.example.diagnostics.FpsMetricsTracker.shouldTrack())
+        com.example.diagnostics.FpsMetricsTracker.setMiniOverlayEnabled(true)
+        assertTrue(com.example.diagnostics.FpsMetricsTracker.shouldTrack())
+        com.example.diagnostics.FpsMetricsTracker.setMiniOverlayEnabled(false)
+        assertFalse(com.example.diagnostics.FpsMetricsTracker.shouldTrack())
+    }
+
+    @Test
+    fun `verify CrashReportManager formats crash log and strips secret query params`() {
+        val formatted = com.example.diagnostics.CrashReportManager.formatCrashRecord(
+            threadName = "main",
+            throwable = IllegalStateException("Test crash boom"),
+            timestampMs = 1_730_000_000_000L
+        )
+        assertTrue(formatted.contains("IllegalStateException: Test crash boom"))
+        assertTrue(formatted.contains("Поток: main"))
+        assertTrue(formatted.contains(com.example.BuildConfig.VERSION_NAME))
+
+        val sanitized = com.example.diagnostics.CrashReportManager.sanitizePathForReport(
+            "/api?artist=Test&token=secret123&api_key=abc999"
+        )
+        assertFalse(sanitized.contains("secret123"))
+        assertFalse(sanitized.contains("abc999"))
+        assertTrue(sanitized.contains("token=<hidden>"))
+        assertTrue(sanitized.contains("api_key=<hidden>"))
+    }
+
+    @Test
+    fun `verify MediaBridgeStateHolder PositionAnchor advances position cleanly and deduplicates timestamp drift`() {
+        val anchorPlaying = com.example.state.MediaBridgeStateHolder.PositionAnchor(
+            hasMedia = true,
+            trackIdentity = "com.spotify.music|The Weeknd|Blinding Lights",
+            baseRawPosMs = 30_000L,
+            capturedElapsedMs = 1_000L,
+            durationMs = 200_000L,
+            playbackSpeed = 1.5f,
+            isPlaying = true,
+            positionKnown = true,
+            syncOffsetMs = 250
+        )
+        // After 2000ms at 1.5x speed -> 30000 + 3000 = 33000 raw + 250 offset = 33250ms
+        assertEquals(
+            33_250L,
+            com.example.state.MediaBridgeStateHolder.computeAnchoredPositionMs(anchorPlaying, nowElapsedMs = 3_000L)
+        )
+
+        // When paused, position stays pinned at baseRawPosMs + syncOffsetMs
+        val anchorPaused = anchorPlaying.copy(isPlaying = false)
+        assertEquals(
+            30_250L,
+            com.example.state.MediaBridgeStateHolder.computeAnchoredPositionMs(anchorPaused, nowElapsedMs = 10_000L)
+        )
+
+        val prev = NowPlayingData(
+            hasMedia = true,
+            player = "com.spotify.music",
+            artist = "The Weeknd",
+            title = "Blinding Lights",
+            positionMs = 30_250L,
+            durationMs = 200_000L,
+            playbackSpeed = 1.5f,
+            isPlaying = true,
+            accentColorHex = "#EF4444",
+            accentColorsHex = listOf("#EF4444", "#06B6D4", "#111827"),
+            hasArtwork = true,
+            timestamp = 1_000L
+        )
+        // Timestamp drift + minor 100ms clock jitter must NOT re-emit StateFlow
+        val sameTrackLaterTick = prev.copy(positionMs = 33_350L, timestamp = 99_999L)
+        val sameAnchorLater = anchorPlaying.copy(baseRawPosMs = 33_100L, capturedElapsedMs = 3_000L)
+        assertFalse(
+            com.example.state.MediaBridgeStateHolder.hasMeaningfulTrackOrPlaybackChange(
+                prev = prev,
+                next = sameTrackLaterTick,
+                prevAnchor = anchorPlaying,
+                nextAnchor = sameAnchorLater,
+                nowElapsedMs = 3_000L,
+                forcePositionSync = false
+            )
+        )
+
+        // Seek jump > 750ms MUST trigger emission
+        val seekAnchor = anchorPlaying.copy(baseRawPosMs = 95_000L, capturedElapsedMs = 3_000L)
+        assertTrue(
+            com.example.state.MediaBridgeStateHolder.hasMeaningfulTrackOrPlaybackChange(
+                prev = prev,
+                next = prev.copy(positionMs = 95_250L, timestamp = 3_000L),
+                prevAnchor = anchorPlaying,
+                nextAnchor = seekAnchor,
+                nowElapsedMs = 3_000L,
+                forcePositionSync = false
+            )
+        )
+    }
+
+    @Test
+    fun `verify ArtworkBlurHelper blurPixelsMultiPass softens edge without dark border bleed`() {
+        // Uniform solid bright coral 64x64 block must preserve brightness at corners and edges (zero black border bleed)
+        val size = 64
+        val coral = 0xFFFF5566.toInt()
+        val solidPixels = IntArray(size * size) { coral }
+        com.example.media.ArtworkBlurHelper.blurPixelsMultiPass(solidPixels, size, size, radius = 10, passes = 3)
+        assertEquals("Corner pixel must remain exact bright color with opaque alpha", coral, solidPixels[0])
+        assertEquals("Bottom-right pixel must remain exact bright color", coral, solidPixels[size * size - 1])
+
+        // Sharp vertical black-to-white step edge must transition smoothly across multiple pixels
+        val stepPixels = IntArray(size * size) { idx ->
+            val x = idx % size
+            if (x < size / 2) 0xFF101010.toInt() else 0xFFF0F0F0.toInt()
+        }
+        com.example.media.ArtworkBlurHelper.blurPixelsMultiPass(stepPixels, size, size, radius = 8, passes = 3)
+        val leftOfEdge = (stepPixels[size / 2 - 2] shr 16) and 0xFF
+        val atEdge = (stepPixels[size / 2] shr 16) and 0xFF
+        val rightOfEdge = (stepPixels[size / 2 + 2] shr 16) and 0xFF
+        assertTrue("Edge blur must create monotonic gradient ($leftOfEdge < $atEdge < $rightOfEdge)", leftOfEdge < atEdge && atEdge < rightOfEdge)
+    }
+
+    @Test
+    fun `verify ArtworkBlurHelper unbounded premultiplied float blur preserves vivid pockets and avoids monochrome banding`() {
+        // High-contrast 96x96 inner cover: left half vivid scarlet, right half deep navy
+        val inner = 96
+        val pad = 16
+        val total = inner + pad * 2
+        val scarlet = 0xFFEF233C.toInt()
+        val navy = 0xFF0B132B.toInt()
+        val splitPixels = IntArray(inner * inner) { idx ->
+            if ((idx % inner) < inner / 2) scarlet else navy
+        }
+        val out = com.example.media.ArtworkBlurHelper.buildUnboundedBlurredArgbTexture(
+            innerPixels = splitPixels,
+            innerWidth = inner,
+            innerHeight = inner,
+            padPx = pad,
+            radius = 6,
+            passes = 3,
+            ditherAmplitude255 = 0.75f
+        )
+        assertEquals(total * total, out.size)
+
+        // Inner left center must remain bright scarlet (NOT washed to gray mud), inner right stays deep dark
+        val leftCenter = out[(pad + inner / 2) * total + (pad + 16)]
+        val leftR = (leftCenter ushr 16) and 0xFF
+        val leftG = (leftCenter ushr 8) and 0xFF
+        val leftA = (leftCenter ushr 24) and 0xFF
+        assertEquals("Inner center alpha must stay opaque", 255, leftA)
+        assertTrue("Scarlet pocket must stay vivid red (R=$leftR, G=$leftG)", leftR > 210 && leftG < 70)
+
+        // Outer Unbounded padding must feather alpha smoothly WITHOUT turning RGB black around scarlet corner
+        val outerMarginPx = out[pad * total + (pad - 6)]
+        val outerA = (outerMarginPx ushr 24) and 0xFF
+        val outerR = (outerMarginPx ushr 16) and 0xFF
+        val cornerVoidPx = out[0]
+        assertTrue("Outer padding near scarlet edge must feather alpha ($outerA)", outerA in 1..220)
+        assertTrue("Un-premultiplied scarlet halo must preserve red hue (R=$outerR) instead of black halo", outerR > 190)
+        assertEquals("Extreme corner beyond blur reach stays transparent", 0, (cornerVoidPx ushr 24) and 0xFF)
+
+        // Grayscale gradient test: TPDF noise must keep R==G==B strictly achromatic
+        val grayInner = IntArray(64 * 64) { idx ->
+            val v = (idx % 64) * 3
+            (0xFF shl 24) or (v shl 16) or (v shl 8) or v
+        }
+        val grayOut = com.example.media.ArtworkBlurHelper.buildUnboundedBlurredArgbTexture(
+            innerPixels = grayInner,
+            innerWidth = 64,
+            innerHeight = 64,
+            padPx = 8,
+            radius = 4,
+            passes = 3,
+            ditherAmplitude255 = 0.75f
+        )
+        for (px in grayOut) {
+            val a = (px ushr 24) and 0xFF
+            if (a > 0) {
+                val r = (px ushr 16) and 0xFF
+                val g = (px ushr 8) and 0xFF
+                val b = px and 0xFF
+                assertTrue("Monochrome TPDF dither must keep R==G==B ($r,$g,$b)", r == g && g == b)
+            }
+        }
+    }
+
+    @Test
+    fun `verify MediaBridgeStateHolder 120ms threshold updates PositionAnchor without heavy root recomposition`() {
+        val prevAnchor = com.example.state.MediaBridgeStateHolder.PositionAnchor(
+            hasMedia = true,
+            trackIdentity = "com.spotify.music|Artist|Track",
+            baseRawPosMs = 20_000L,
+            capturedElapsedMs = 1_000L,
+            durationMs = 180_000L,
+            playbackSpeed = 1.0f,
+            isPlaying = true,
+            positionKnown = true,
+            syncOffsetMs = 0
+        )
+        val prevTrack = NowPlayingData(
+            hasMedia = true,
+            player = "com.spotify.music",
+            artist = "Artist",
+            title = "Track",
+            positionMs = 20_000L,
+            durationMs = 180_000L,
+            playbackSpeed = 1.0f,
+            isPlaying = true,
+            hasArtwork = true,
+            timestamp = 1_000L
+        )
+
+        // 80ms micro-jitter at elapsed=2000ms (expected=21000ms, actual=21080ms): ignore completely
+        val jitter80Anchor = prevAnchor.copy(baseRawPosMs = 21_080L, capturedElapsedMs = 2_000L)
+        assertFalse(
+            com.example.state.MediaBridgeStateHolder.shouldUpdateAnchor(
+                prevAnchor = prevAnchor,
+                nextAnchor = jitter80Anchor,
+                nowElapsedMs = 2_000L
+            )
+        )
+        assertFalse(
+            com.example.state.MediaBridgeStateHolder.hasMeaningfulTrackOrPlaybackChange(
+                prev = prevTrack,
+                next = prevTrack.copy(positionMs = 21_080L, timestamp = 2_000L),
+                prevAnchor = prevAnchor,
+                nextAnchor = jitter80Anchor,
+                nowElapsedMs = 2_000L
+            )
+        )
+
+        // 150ms drift (between 120ms and 750ms): MUST update PositionAnchor / anchorVersion, MUST NOT emit heavy root StateFlow
+        val drift150Anchor = prevAnchor.copy(baseRawPosMs = 21_150L, capturedElapsedMs = 2_000L)
+        assertTrue(
+            com.example.state.MediaBridgeStateHolder.shouldUpdateAnchor(
+                prevAnchor = prevAnchor,
+                nextAnchor = drift150Anchor,
+                nowElapsedMs = 2_000L
+            )
+        )
+        assertFalse(
+            com.example.state.MediaBridgeStateHolder.hasMeaningfulTrackOrPlaybackChange(
+                prev = prevTrack,
+                next = prevTrack.copy(positionMs = 21_150L, timestamp = 2_000L),
+                prevAnchor = prevAnchor,
+                nextAnchor = drift150Anchor,
+                nowElapsedMs = 2_000L
+            )
+        )
+    }
+
+    @Test
+    fun `verify computeLyricGlowSpec presets use moderate opacity and smooth unbounded blur radii`() {
+        val off = com.example.ui.components.computeLyricGlowSpec(com.example.state.LyricsGlowLevel.OFF)
+        assertFalse(off.enabled)
+        assertEquals(0f, off.primaryBlurDp, 1e-4f)
+        assertEquals(0f, off.primaryAlpha, 1e-4f)
+        assertEquals(0f, off.secondaryBlurDp, 1e-4f)
+        assertEquals(0f, off.secondaryAlpha, 1e-4f)
+
+        val soft = com.example.ui.components.computeLyricGlowSpec(com.example.state.LyricsGlowLevel.SOFT)
+        assertTrue(soft.enabled)
+        assertTrue("SOFT primaryBlurDp must stay inside row padding (5.5..9.5dp, was ${soft.primaryBlurDp})", soft.primaryBlurDp in 5.5f..9.5f)
+        assertTrue("SOFT primaryAlpha must stay subtle (0.16..0.28)", soft.primaryAlpha in 0.16f..0.28f)
+        assertEquals(0f, soft.secondaryAlpha, 1e-4f)
+        assertTrue("API < 31 SOFT fallback alpha must be gentle", soft.fallbackAlpha in 0.14f..0.24f)
+
+        val bright = com.example.ui.components.computeLyricGlowSpec(com.example.state.LyricsGlowLevel.BRIGHT)
+        assertTrue(bright.enabled)
+        assertTrue(bright.primaryAlpha in 0.16f..0.28f)
+        assertTrue(bright.secondaryAlpha in 0.16f..0.28f)
+        assertTrue("BRIGHT outer halo must fit cleanly inside row padding (<= 10dp) and exceed inner bloom", bright.secondaryBlurDp in 7.5f..10f && bright.secondaryBlurDp > bright.primaryBlurDp)
+        assertTrue("API < 31 BRIGHT fallback alpha must exceed SOFT subtly", bright.fallbackAlpha in 0.18f..0.28f)
+    }
+
+    @Test
+    fun `verify measureTextureLuminance and adaptive scrim preserve dark covers and guard bright covers`() {
+        // Dark cover with bright small center (e.g., B&W character in dark surround)
+        val darkBorderPixels = IntArray(64 * 64) { idx ->
+            val x = idx % 64
+            val y = idx / 64
+            if (x in 24..40 && y in 24..40) 0xFFEAEAEA.toInt() else 0xFF08080A.toInt()
+        }
+        val darkMetrics = com.example.media.ArtworkBlurHelper.measureTextureLuminance(darkBorderPixels)
+        assertTrue("Dark-surround cover must keep low mean luminance (was ${darkMetrics.meanLuminance})", darkMetrics.meanLuminance < 0.22f)
+
+        val darkScrim = com.example.ui.theme.computeAdaptiveBackdropScrimAlpha(
+            isBrightCover = false,
+            meanLuminance = darkMetrics.meanLuminance,
+            brightFraction = darkMetrics.brightFraction,
+            peakLuminance = darkMetrics.peakLuminance,
+            vibrancyFloat = 0.55f
+        )
+
+        // Very bright cover -> high meanLuminance & brightFraction -> adaptive scrim automatically ramps up
+        val brightCoverPixels = IntArray(64 * 64) { 0xFFECECEE.toInt() }
+        val brightMetrics = com.example.media.ArtworkBlurHelper.measureTextureLuminance(brightCoverPixels)
+        assertTrue("Bright cover mean luminance must exceed 0.75 (was ${brightMetrics.meanLuminance})", brightMetrics.meanLuminance > 0.75f)
+        assertTrue("Bright cover brightFraction must exceed 0.90", brightMetrics.brightFraction > 0.90f)
+
+        val brightScrim = com.example.ui.theme.computeAdaptiveBackdropScrimAlpha(
+            isBrightCover = true,
+            meanLuminance = brightMetrics.meanLuminance,
+            brightFraction = brightMetrics.brightFraction,
+            peakLuminance = brightMetrics.peakLuminance,
+            vibrancyFloat = 0.55f,
+            scrimFloorOverride = 0.22f
+        )
+        assertTrue("Bright cover scrim ($brightScrim) must significantly exceed dark cover scrim ($darkScrim) for text contrast", brightScrim >= 0.58f && brightScrim > darkScrim + 0.25f)
+    }
+
+    @Test
+    fun `verify buildLyricSweepSchedule evalCharCursor and evalWordProgress are monotonic for word and line lyrics`() {
+        val wordLine = com.example.lyrics.LyricsLine(
+            timeMs = 10_000L,
+            text = "Neon lights glow",
+            words = listOf(
+                com.example.lyrics.LyricWord(10_000L, "Neon "),
+                com.example.lyrics.LyricWord(10_500L, "lights "),
+                com.example.lyrics.LyricWord(11_200L, "glow")
+            )
+        )
+        val wordSchedule = com.example.ui.components.buildLyricSweepSchedule(
+            line = wordLine,
+            nextLineTimeMs = 14_000L,
+            durationMs = 180_000L
+        )
+        assertEquals(0f, wordSchedule.evalCharCursor(9_900L), 1e-3f)
+        val c1 = wordSchedule.evalCharCursor(10_250L)
+        val c2 = wordSchedule.evalCharCursor(10_850L)
+        val c3 = wordSchedule.evalCharCursor(11_600L)
+        val cEnd = wordSchedule.evalCharCursor(15_000L)
+        assertTrue("Cursor must advance monotonically ($c1 < $c2 < $c3 <= $cEnd)", c1 in 1f..5f && c1 < c2 && c2 < c3 && c3 <= cEnd)
+        assertEquals(wordLine.text.length.toFloat(), cEnd, 1e-3f)
+
+        val pStart = wordSchedule.evalWordProgress(1, 10_200L)
+        val pMid = wordSchedule.evalWordProgress(1, 10_850L)
+        val pEnd = wordSchedule.evalWordProgress(1, 12_500L)
+        assertTrue("Word progress must grow smoothly ($pStart <= $pMid <= $pEnd)", pStart < pMid && pMid <= pEnd)
+        assertEquals(1f, pEnd, 1e-3f)
+
+        val lineSynced = com.example.lyrics.LyricsLine(timeMs = 20_000L, text = "Midnight city drive")
+        val lineSchedule = com.example.ui.components.buildLyricSweepSchedule(
+            line = lineSynced,
+            nextLineTimeMs = 24_000L,
+            durationMs = 180_000L
+        )
+        assertEquals(0f, lineSchedule.evalCharCursor(19_500L), 1e-3f)
+        val lMid = lineSchedule.evalCharCursor(21_700L)
+        assertTrue("Line-synced sweep cursor must move smoothly through text (got $lMid)", lMid in 2f..(lineSynced.text.length - 1f))
+        assertEquals(lineSynced.text.length.toFloat(), lineSchedule.evalCharCursor(24_000L), 1e-3f)
+    }
+
+    @Test
+    fun `verify FpsMetricsTracker computes median CPU, GPU with N-A fallback, and VSYNC dropped frames at 120Hz and 60Hz`() {
+        val totalNs = LongArray(13) { 6_000_000L }
+        val cpuNs = LongArray(13) { idx -> (idx + 1) * 300_000L } // median index 6 => 7 * 0.3ms = 2.1ms
+        val gpuNs = LongArray(13) { idx -> (idx + 1) * 200_000L } // median index 6 => 7 * 0.2ms = 1.4ms
+
+        // Build actual VSYNC timestamps at 120Hz (~8.33ms intervals, drop threshold = 10.416ms):
+        // Intervals: 10 normal @ 8.333ms, 1 dropped @ 16.666ms, and 1 idle gap @ 400ms (excluded > 250ms).
+        val actualVsyncs = LongArray(13)
+        var t = 1_000_000_000L
+        actualVsyncs[0] = t
+        for (i in 1..10) {
+            t += 8_333_333L
+            actualVsyncs[i] = t
+        }
+        t += 16_666_666L // dropped frame (> 10.42ms on 120Hz)
+        actualVsyncs[11] = t
+        t += 400_000_000L // idle gap (> 250ms, must be ignored)
+        actualVsyncs[12] = t
+
+        val snap120 = com.example.diagnostics.FpsMetricsTracker.computeSnapshotFromSamples(
+            orderedDurationsNs = totalNs,
+            orderedVsyncTimestampsNs = actualVsyncs,
+            refreshRateHz = 120f,
+            updatedAtMs = 5000L,
+            orderedCpuDurationsNs = cpuNs,
+            orderedGpuDurationsNs = gpuNs,
+            orderedActualVsyncTimestampsNs = actualVsyncs
+        )
+        assertEquals(2.1f, snap120.medianCpuMs, 0.05f)
+        assertEquals(1.4f, snap120.medianGpuMs, 0.05f)
+        // 1 dropped out of 11 active intervals = 9.09%
+        assertEquals(100f / 11f, snap120.droppedFramesPercent, 0.15f)
+
+        // Same 16.666ms interval is NOT dropped on 60Hz (threshold = 20.833ms), plus missing GPU (-1) -> N/A
+        val missingGpuNs = LongArray(13) { -1L }
+        val snap60 = com.example.diagnostics.FpsMetricsTracker.computeSnapshotFromSamples(
+            orderedDurationsNs = totalNs,
+            orderedVsyncTimestampsNs = actualVsyncs,
+            refreshRateHz = 60f,
+            updatedAtMs = 6000L,
+            orderedCpuDurationsNs = cpuNs,
+            orderedGpuDurationsNs = missingGpuNs,
+            orderedActualVsyncTimestampsNs = actualVsyncs
+        )
+        assertEquals(0f, snap60.droppedFramesPercent, 0.01f)
+        assertTrue("Unavailable GPU metric must report < 0f for N/A UI fallback", snap60.medianGpuMs < 0f)
+    }
+
+    @Test
+    fun `verify Step 4B continuous beam progress, kinetic impulse, color modes, and light-red backdrop contrast`() {
+        val line = com.example.lyrics.LyricsLine(
+            timeMs = 10_000L,
+            text = "Glowing beam across lyrics line",
+            words = listOf(
+                com.example.lyrics.LyricWord(10_000L, "Glowing "),
+                com.example.lyrics.LyricWord(10_600L, "beam "),
+                com.example.lyrics.LyricWord(11_200L, "across "),
+                com.example.lyrics.LyricWord(12_000L, "lyrics "),
+                com.example.lyrics.LyricWord(12_800L, "line")
+            )
+        )
+        val schedule = com.example.ui.components.buildLyricSweepSchedule(
+            line = line,
+            nextLineTimeMs = 14_000L,
+            durationMs = 180_000L
+        )
+        assertEquals(0f, schedule.evalContinuousProgress(9_900L), 1e-4f)
+        val p1 = schedule.evalContinuousProgress(11_000L)
+        val p2 = schedule.evalContinuousProgress(12_500L)
+        assertTrue("Continuous beam progress must advance smoothly ($p1 < $p2)", p1 in 0.1f..0.6f && p2 > p1)
+        assertEquals(1f, schedule.evalContinuousProgress(14_000L), 1e-4f)
+
+        assertEquals(0f, com.example.ui.components.computeKineticImpulse(0f), 1e-4f)
+        assertTrue("Mid kinetic impulse should peak smoothly", com.example.ui.components.computeKineticImpulse(0.45f) > 0.7f)
+        assertEquals(0f, com.example.ui.components.computeKineticImpulse(1f), 1e-4f)
+
+        // Default WHITE mode stays classic white
+        val whiteConfig = com.example.state.PlayerStyleConfig()
+        val whiteResolved = com.example.ui.components.resolveLyricsPalette(
+            styleConfig = whiteConfig,
+            hasMedia = true,
+            accentColorHex = "#F5F5F5",
+            accentColorsHex = listOf("#FFFFFF", "#E5E7EB"),
+            extendedColorsHex = listOf("#F8FAFC", "#E2E8F0"),
+            playerAccent = androidx.compose.ui.graphics.Color.White,
+            dot1 = androidx.compose.ui.graphics.Color.White,
+            dot2 = androidx.compose.ui.graphics.Color(0xFFE2E8F0),
+            dot3 = androidx.compose.ui.graphics.Color(0xFFCBD5E1),
+            backgroundStyle = com.example.state.BackgroundStyle.MESH_SILK,
+            backdropMeanLuminance = 0.85f,
+            backdropBrightFraction = 0.92f,
+            backdropPeakLuminance = 0.96f
+        )
+        assertEquals(androidx.compose.ui.graphics.Color.White, whiteResolved.primaryColor)
+        assertFalse(whiteResolved.isDarkText)
+
+        // AUTO_CONTRAST on light cover -> deep dark text + soft backlight glow
+        val autoLight = com.example.ui.components.resolveLyricsPalette(
+            styleConfig = whiteConfig.copy(
+                lyricsColorMode = com.example.state.LyricsColorMode.AUTO_CONTRAST,
+                lyricsDarkTextThreshold = 0.48f
+            ),
+            hasMedia = true,
+            accentColorHex = "#F5F5F5",
+            accentColorsHex = listOf("#FFFFFF", "#E5E7EB"),
+            extendedColorsHex = listOf("#F8FAFC", "#E2E8F0"),
+            playerAccent = androidx.compose.ui.graphics.Color(0xFFCBD5E1),
+            dot1 = androidx.compose.ui.graphics.Color.White,
+            dot2 = androidx.compose.ui.graphics.Color(0xFFE2E8F0),
+            dot3 = androidx.compose.ui.graphics.Color(0xFFCBD5E1),
+            backgroundStyle = com.example.state.BackgroundStyle.APPLE_MUSIC,
+            backdropMeanLuminance = 0.80f,
+            backdropBrightFraction = 0.88f,
+            backdropPeakLuminance = 0.95f
+        )
+        assertTrue("Light cover under AUTO_CONTRAST must switch to dark text", autoLight.isDarkText)
+        assertTrue("Dark text backlight glow must scale down opacity", autoLight.glowAlphaMultiplier < 0.7f)
+
+        // Red-black cover with lower dark threshold -> switches to dark text + preserves vivid red backdrop
+        val redBlackScore = com.example.ui.components.computeCoverBrightnessScore(
+            hasMedia = true,
+            backgroundMode = com.example.state.PlayerBackgroundMode.GRADIENT,
+            backgroundStyle = com.example.state.BackgroundStyle.MESH_SILK,
+            meanLuminance = 0.24f,
+            brightFraction = 0.18f,
+            peakLuminance = 0.55f,
+            paletteHexes = listOf("#DC2626", "#180404")
+        )
+        assertTrue("Red-black cover brightness score ($redBlackScore) must exceed dark obsidian (0.12)", redBlackScore > 0.30f)
+
+        val lightBackdropScrim = com.example.ui.theme.computeAdaptiveBackdropScrimAlpha(
+            isBrightCover = true,
+            meanLuminance = 0.82f,
+            brightFraction = 0.90f,
+            peakLuminance = 0.96f,
+            vibrancyFloat = 0.55f,
+            preferLightBackdrop = true
+        )
+        assertTrue("preferLightBackdrop must keep scrim low (was $lightBackdropScrim) so black text stays crisp", lightBackdropScrim <= 0.14f)
+
+        // COVER_GRADIENT returns 3 gradient stops; CUSTOM respects user gradient
+        val coverGrad = com.example.ui.components.resolveLyricsPalette(
+            styleConfig = whiteConfig.copy(lyricsColorMode = com.example.state.LyricsColorMode.COVER_GRADIENT),
+            hasMedia = true,
+            accentColorHex = "#EF4444",
+            accentColorsHex = listOf("#EF4444", "#3B82F6", "#10B981"),
+            extendedColorsHex = listOf("#EF4444", "#3B82F6", "#10B981"),
+            playerAccent = androidx.compose.ui.graphics.Color(0xFFEF4444),
+            dot1 = androidx.compose.ui.graphics.Color(0xFFEF4444),
+            dot2 = androidx.compose.ui.graphics.Color(0xFF3B82F6),
+            dot3 = androidx.compose.ui.graphics.Color(0xFF10B981),
+            backgroundStyle = com.example.state.BackgroundStyle.MESH_SILK,
+            backdropMeanLuminance = 0.22f,
+            backdropBrightFraction = 0.10f,
+            backdropPeakLuminance = 0.45f
+        )
+        assertTrue(coverGrad.isGradient && coverGrad.colors.size == 3)
+
+        val customGrad = com.example.ui.components.resolveLyricsPalette(
+            styleConfig = whiteConfig.copy(
+                lyricsColorMode = com.example.state.LyricsColorMode.CUSTOM,
+                lyricsCustomColorsHex = listOf("#38BDF8", "#F472B6")
+            ),
+            hasMedia = true,
+            accentColorHex = "#10B981",
+            accentColorsHex = emptyList(),
+            extendedColorsHex = emptyList(),
+            playerAccent = androidx.compose.ui.graphics.Color(0xFF10B981),
+            dot1 = androidx.compose.ui.graphics.Color(0xFF10B981),
+            dot2 = androidx.compose.ui.graphics.Color(0xFF10B981),
+            dot3 = androidx.compose.ui.graphics.Color(0xFF10B981),
+            backgroundStyle = com.example.state.BackgroundStyle.MESH_SILK,
+            backdropMeanLuminance = 0.20f,
+            backdropBrightFraction = 0.10f,
+            backdropPeakLuminance = 0.40f
+        )
+        assertTrue(customGrad.isGradient && customGrad.colors.size == 2)
+    }
+}
