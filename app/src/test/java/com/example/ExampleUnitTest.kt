@@ -2701,4 +2701,101 @@ class ExampleUnitTest {
         assertTrue("Light cover must trigger dark obsidian text", darkAuto.isDarkText)
         assertTrue("Dark text must suppress white glow smudge (was ${darkAuto.glowAlphaMultiplier})", darkAuto.glowAlphaMultiplier <= 0.22f)
     }
+
+    @Test
+    fun `verify high-res float Gaussian glow padding prevents rectangular edge clipping`() {
+        val metrics = com.example.ui.components.computeGlowBitmapMetrics(
+            contentW = 860f,
+            contentH = 120f,
+            blurPx = 29.4f
+        )
+        assertTrue("Glow scale should stay high-resolution (>= 0.70f, was ${metrics.scale})", metrics.scale >= 0.70f)
+        assertTrue("4-pass Gaussian radius should match wide bloom (>= 12, was ${metrics.radius})", metrics.radius >= 12)
+        val bmpPad = (metrics.unscaledPadPx * metrics.scale).toInt()
+        assertTrue(
+            "Bitmap padding ($bmpPad) must exceed 4*radius (${4 * metrics.radius}) so outer edges stay exact zero",
+            bmpPad >= 4 * metrics.radius + 6
+        )
+
+        val w = metrics.bmpW
+        val h = metrics.bmpH
+        val src = FloatArray(w * h)
+        val tmp = FloatArray(w * h)
+        for (y in bmpPad until (h - bmpPad)) {
+            for (x in bmpPad until (w - bmpPad)) {
+                src[y * w + x] = 255f
+            }
+        }
+        repeat(4) {
+            com.example.ui.components.boxBlurFloatChannelPass(src, tmp, w, h, metrics.radius)
+        }
+        for (x in 0 until w) {
+            assertEquals("Top edge must remain exact 0 at x=$x", 0f, src[x], 1e-4f)
+            assertEquals("Bottom edge must remain exact 0 at x=$x", 0f, src[(h - 1) * w + x], 1e-4f)
+        }
+        for (y in 0 until h) {
+            assertEquals("Left edge must remain exact 0 at y=$y", 0f, src[y * w], 1e-4f)
+            assertEquals("Right edge must remain exact 0 at y=$y", 0f, src[y * w + (w - 1)], 1e-4f)
+        }
+    }
+
+    @Test
+    fun `verify readability guard reports when neon gradient is modified or collapsed vs untouched`() {
+        val neonStops = listOf("#38BDF8", "#A855F7", "#F472B6")
+        val neonOnBrightAuto = com.example.ui.components.resolveLyricsPalette(
+            styleConfig = com.example.state.PlayerStyleConfig(
+                backgroundMode = com.example.state.PlayerBackgroundMode.GRADIENT,
+                lyricsColorMode = com.example.state.LyricsColorMode.CUSTOM,
+                lyricsCustomColorsHex = neonStops,
+                lyricsReadabilityGuard = com.example.state.LyricsReadabilityGuard.AUTO,
+                lyricsDarkTextThreshold = 0.48f
+            ),
+            hasMedia = true,
+            accentColorHex = "#E2E8F0",
+            accentColorsHex = listOf("#FFFFFF", "#E2E8F0"),
+            extendedColorsHex = listOf("#FFFFFF", "#CBD5E1"),
+            playerAccent = androidx.compose.ui.graphics.Color(0xFFE2E8F0),
+            dot1 = androidx.compose.ui.graphics.Color.White,
+            dot2 = androidx.compose.ui.graphics.Color(0xFFE2E8F0),
+            dot3 = androidx.compose.ui.graphics.Color(0xFFCBD5E1),
+            backgroundStyle = com.example.state.BackgroundStyle.APPLE_MUSIC,
+            backdropMeanLuminance = 0.85f,
+            backdropBrightFraction = 0.90f,
+            backdropPeakLuminance = 0.98f
+        )
+        assertTrue(neonOnBrightAuto.isReadabilityModified)
+        assertEquals(
+            com.example.ui.components.ReadabilityModificationKind.COLLAPSED_FOR_CONTRAST,
+            neonOnBrightAuto.readabilityModificationKind
+        )
+        assertEquals(3, neonOnBrightAuto.rawColors.size)
+
+        val neonOnBrightOff = com.example.ui.components.resolveLyricsPalette(
+            styleConfig = com.example.state.PlayerStyleConfig(
+                backgroundMode = com.example.state.PlayerBackgroundMode.GRADIENT,
+                lyricsColorMode = com.example.state.LyricsColorMode.CUSTOM,
+                lyricsCustomColorsHex = neonStops,
+                lyricsReadabilityGuard = com.example.state.LyricsReadabilityGuard.OFF,
+                lyricsAdaptiveContrastEnabled = false,
+                lyricsDarkTextThreshold = 0.48f
+            ),
+            hasMedia = true,
+            accentColorHex = "#E2E8F0",
+            accentColorsHex = listOf("#FFFFFF", "#E2E8F0"),
+            extendedColorsHex = listOf("#FFFFFF", "#CBD5E1"),
+            playerAccent = androidx.compose.ui.graphics.Color(0xFFE2E8F0),
+            dot1 = androidx.compose.ui.graphics.Color.White,
+            dot2 = androidx.compose.ui.graphics.Color(0xFFE2E8F0),
+            dot3 = androidx.compose.ui.graphics.Color(0xFFCBD5E1),
+            backgroundStyle = com.example.state.BackgroundStyle.APPLE_MUSIC,
+            backdropMeanLuminance = 0.85f,
+            backdropBrightFraction = 0.90f,
+            backdropPeakLuminance = 0.98f
+        )
+        assertFalse(neonOnBrightOff.isReadabilityModified)
+        assertEquals(
+            com.example.ui.components.ReadabilityModificationKind.NONE,
+            neonOnBrightOff.readabilityModificationKind
+        )
+    }
 }

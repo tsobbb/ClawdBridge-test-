@@ -27,8 +27,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Remove
+import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -80,6 +82,7 @@ import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.LivingPaletteState
 import com.example.ui.theme.NestedSurface
 import com.example.ui.theme.SecondaryGlass
+import com.example.ui.theme.SemanticAmber
 import com.example.ui.theme.SpecularStroke
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
@@ -95,6 +98,12 @@ import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
+enum class ReadabilityModificationKind {
+    NONE,
+    TONE_ADJUSTED,
+    COLLAPSED_FOR_CONTRAST
+}
+
 @Immutable
 data class ResolvedLyricsPalette(
     val colors: List<Color>,
@@ -106,7 +115,10 @@ data class ResolvedLyricsPalette(
     val backdropLightnessScore: Float,
     val glowColors: List<Color> = listOf(glowColor),
     val inactiveColor: Color = primaryColor,
-    val inactiveMinAlpha: Float = 0.30f
+    val inactiveMinAlpha: Float = 0.30f,
+    val rawColors: List<Color> = colors,
+    val isReadabilityModified: Boolean = false,
+    val readabilityModificationKind: ReadabilityModificationKind = ReadabilityModificationKind.NONE
 ) {
     companion object {
         val DEFAULT_WHITE = ResolvedLyricsPalette(
@@ -119,7 +131,10 @@ data class ResolvedLyricsPalette(
             backdropLightnessScore = 0.18f,
             glowColors = listOf(Color.White),
             inactiveColor = Color.White,
-            inactiveMinAlpha = 0.30f
+            inactiveMinAlpha = 0.30f,
+            rawColors = listOf(Color.White),
+            isReadabilityModified = false,
+            readabilityModificationKind = ReadabilityModificationKind.NONE
         )
     }
 }
@@ -341,6 +356,74 @@ private fun boostNeonGlowColor(color: Color): Color {
     val targetL = (lch.l + 0.08f).coerceIn(0.60f, 0.88f)
     val targetC = (lch.c * 1.18f).coerceIn(0.10f, 0.37f)
     return ContrastGuard.oklchToRgb(targetL, targetC, lch.h).rgbToComposeColor()
+}
+
+private fun classifyReadabilityModification(
+    adaptiveContrast: Boolean,
+    rawColors: List<Color>,
+    adjustedColors: List<Color>,
+    isDarkResult: Boolean
+): ReadabilityModificationKind {
+    if (!adaptiveContrast || rawColors.isEmpty() || adjustedColors.isEmpty()) {
+        return ReadabilityModificationKind.NONE
+    }
+    var anyPerceptibleShift = false
+    var hadSaturatedOrLightRaw = false
+    for (i in rawColors.indices) {
+        val raw = rawColors[i]
+        val adj = adjustedColors.getOrElse(i) { adjustedColors.last() }
+        val rawLch = ContrastGuard.rgbToOklch(raw.toRgbInt())
+        val adjLch = ContrastGuard.rgbToOklch(adj.toRgbInt())
+        if (rawLch.c >= 0.08f || relativeLuminance(raw) >= 0.25f) {
+            hadSaturatedOrLightRaw = true
+        }
+        val dL = abs(rawLch.l - adjLch.l)
+        val dC = abs(rawLch.c - adjLch.c)
+        val dRgb = max(abs(raw.red - adj.red), max(abs(raw.green - adj.green), abs(raw.blue - adj.blue)))
+        if (dL > 0.045f || dC > 0.035f || dRgb > 0.08f) {
+            anyPerceptibleShift = true
+        }
+    }
+    if (!anyPerceptibleShift) return ReadabilityModificationKind.NONE
+
+    if (rawColors.size >= 2) {
+        fun maxPairSpread(list: List<Color>): Float {
+            var best = 0f
+            for (a in list.indices) {
+                for (b in a + 1 until list.size) {
+                    val ca = list[a]
+                    val cb = list[b]
+                    val delta = abs(ca.red - cb.red) + abs(ca.green - cb.green) + abs(ca.blue - cb.blue)
+                    if (delta > best) best = delta
+                }
+            }
+            return best
+        }
+        val rawSpread = maxPairSpread(rawColors)
+        val adjSpread = maxPairSpread(adjustedColors)
+        val rawAvgLum = rawColors.map { relativeLuminance(it) }.average().toFloat()
+        val collapsedSpread = rawSpread >= 0.18f && adjSpread < rawSpread * 0.42f
+        val flippedToDark = isDarkResult && hadSaturatedOrLightRaw && rawAvgLum > 0.22f
+        val washedToWhite = adjustedColors.all {
+            relativeLuminance(it) > 0.85f && ContrastGuard.rgbToOklch(it.toRgbInt()).c < 0.045f
+        } && rawColors.any { ContrastGuard.rgbToOklch(it.toRgbInt()).c >= 0.09f }
+        if (collapsedSpread || flippedToDark || washedToWhite) {
+            return ReadabilityModificationKind.COLLAPSED_FOR_CONTRAST
+        }
+    } else {
+        val raw = rawColors.first()
+        val adj = adjustedColors.first()
+        val rawLum = relativeLuminance(raw)
+        val adjLum = relativeLuminance(adj)
+        val rawC = ContrastGuard.rgbToOklch(raw.toRgbInt()).c
+        val adjC = ContrastGuard.rgbToOklch(adj.toRgbInt()).c
+        val flippedPolarity = (rawLum >= 0.25f && adjLum < 0.10f) || (rawLum < 0.14f && adjLum > 0.72f)
+        val desaturatedNeon = rawC >= 0.10f && adjC < 0.045f
+        if (flippedPolarity || desaturatedNeon) {
+            return ReadabilityModificationKind.COLLAPSED_FOR_CONTRAST
+        }
+    }
+    return ReadabilityModificationKind.TONE_ADJUSTED
 }
 
 /**
@@ -765,6 +848,11 @@ internal fun resolveLyricsPalette(
                 hsl.s * 1.35f + (1f - abs(hsl.l - 0.62f)) * 0.45f + wcagBonus
             } ?: playerAccent
 
+            val rawBase = when (styleConfig.lyricsCoverAccentTone) {
+                LyricsCoverAccentTone.DARK -> darkCandidate
+                LyricsCoverAccentTone.VIBRANT -> vibrantCandidate
+                LyricsCoverAccentTone.AUTO -> if (prefersDarkOnBackdrop) darkCandidate else vibrantCandidate
+            }
             val chosenRaw = when (styleConfig.lyricsCoverAccentTone) {
                 LyricsCoverAccentTone.DARK -> {
                     if (adaptiveContrast) guardColorForBackdrop(darkCandidate, forceDark = true) else darkCandidate
@@ -780,6 +868,12 @@ internal fun resolveLyricsPalette(
             val isDark = relativeLuminance(chosenRaw) < 0.28f
             val (glowCols, glowCol, glowMul) = buildGlowPalette(listOf(chosenRaw), isDark)
             val (inactiveCol, inactiveFloor) = computeInactiveReadability(listOf(chosenRaw), isDark)
+            val modKind = classifyReadabilityModification(
+                adaptiveContrast = adaptiveContrast,
+                rawColors = listOf(rawBase),
+                adjustedColors = listOf(chosenRaw),
+                isDarkResult = isDark
+            )
             ResolvedLyricsPalette(
                 colors = listOf(chosenRaw),
                 isGradient = false,
@@ -790,7 +884,10 @@ internal fun resolveLyricsPalette(
                 backdropLightnessScore = lightnessScore,
                 glowColors = glowCols,
                 inactiveColor = inactiveCol,
-                inactiveMinAlpha = inactiveFloor
+                inactiveMinAlpha = inactiveFloor,
+                rawColors = listOf(rawBase),
+                isReadabilityModified = modKind != ReadabilityModificationKind.NONE,
+                readabilityModificationKind = modKind
             )
         }
 
@@ -848,6 +945,16 @@ internal fun resolveLyricsPalette(
             val primary = adjustedStops.first()
             val (glowCols, glowCol, glowMul) = buildGlowPalette(adjustedStops, isDark)
             val (inactiveCol, inactiveFloor) = computeInactiveReadability(adjustedStops, isDark)
+            val modKind = if (isPureBlackGradient) {
+                ReadabilityModificationKind.NONE
+            } else {
+                classifyReadabilityModification(
+                    adaptiveContrast = adaptiveContrast,
+                    rawColors = rawStops,
+                    adjustedColors = adjustedStops,
+                    isDarkResult = isDark
+                )
+            }
             ResolvedLyricsPalette(
                 colors = adjustedStops,
                 isGradient = true,
@@ -858,7 +965,10 @@ internal fun resolveLyricsPalette(
                 backdropLightnessScore = lightnessScore,
                 glowColors = glowCols,
                 inactiveColor = inactiveCol,
-                inactiveMinAlpha = inactiveFloor
+                inactiveMinAlpha = inactiveFloor,
+                rawColors = rawStops,
+                isReadabilityModified = modKind != ReadabilityModificationKind.NONE,
+                readabilityModificationKind = modKind
             )
         }
 
@@ -889,6 +999,12 @@ internal fun resolveLyricsPalette(
             val primary = adjustedStops.first()
             val (glowCols, glowCol, glowMul) = buildGlowPalette(adjustedStops, isDark)
             val (inactiveCol, inactiveFloor) = computeInactiveReadability(adjustedStops, isDark)
+            val modKind = classifyReadabilityModification(
+                adaptiveContrast = adaptiveContrast,
+                rawColors = parsedStops,
+                adjustedColors = adjustedStops,
+                isDarkResult = isDark
+            )
             ResolvedLyricsPalette(
                 colors = adjustedStops,
                 isGradient = adjustedStops.size >= 2,
@@ -899,7 +1015,10 @@ internal fun resolveLyricsPalette(
                 backdropLightnessScore = lightnessScore,
                 glowColors = glowCols,
                 inactiveColor = inactiveCol,
-                inactiveMinAlpha = inactiveFloor
+                inactiveMinAlpha = inactiveFloor,
+                rawColors = parsedStops,
+                isReadabilityModified = modKind != ReadabilityModificationKind.NONE,
+                readabilityModificationKind = modKind
             )
         }
     }
@@ -1336,6 +1455,183 @@ internal fun LyricsColorSettingsSection(
                         )
                     )
                 )
+                if (resolvedPalette.isReadabilityModified) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = Color(0xCC0D1017),
+                        border = BorderStroke(0.5.dp, SemanticAmber.copy(alpha = 0.50f)),
+                        modifier = Modifier.testTag("lyrics_preview_guard_badge")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Shield,
+                                contentDescription = null,
+                                tint = SemanticAmber,
+                                modifier = Modifier.size(12.dp)
+                            )
+                            Text(
+                                text = "Защита (${styleConfig.lyricsReadabilityGuard.label}) изменила цвет под фон",
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    color = Color(0xFFFDE68A),
+                                    fontWeight = FontWeight.Medium
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        if (resolvedPalette.isReadabilityModified &&
+            styleConfig.lyricsReadabilityGuard != LyricsReadabilityGuard.OFF
+        ) {
+            val isCollapsed = resolvedPalette.readabilityModificationKind == ReadabilityModificationKind.COLLAPSED_FOR_CONTRAST
+            val guardLabel = styleConfig.lyricsReadabilityGuard.label
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = SemanticAmber.copy(alpha = 0.10f),
+                border = BorderStroke(0.75.dp, SemanticAmber.copy(alpha = 0.38f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("lyrics_readability_notice_banner")
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.Top,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Info,
+                            contentDescription = "Предупреждение защиты читаемости",
+                            tint = SemanticAmber,
+                            modifier = Modifier
+                                .padding(top = 1.dp)
+                                .size(16.dp)
+                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Text(
+                                text = if (isCollapsed) {
+                                    "Неон или градиент перекрыт защитой"
+                                } else {
+                                    "Оттенки скорректированы защитой читаемости"
+                                },
+                                style = MaterialTheme.typography.labelLarge.copy(
+                                    color = Color(0xFFFDE68A),
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            )
+                            Text(
+                                text = if (isCollapsed) {
+                                    "Режим «$guardLabel» перевёл цвет в контрастный тон, чтобы текст не слился с текущим фоном."
+                                } else {
+                                    "Режим «$guardLabel» изменил яркость или насыщенность оттенков для читаемости на текущем фоне."
+                                },
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    color = TextSecondary
+                                )
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Text(
+                                text = "Было:",
+                                style = MaterialTheme.typography.labelSmall.copy(color = TextMuted)
+                            )
+                            resolvedPalette.rawColors.take(3).forEach { rawC ->
+                                Box(
+                                    modifier = Modifier
+                                        .size(10.dp)
+                                        .clip(CircleShape)
+                                        .background(rawC)
+                                        .border(0.5.dp, Color.White.copy(alpha = 0.35f), CircleShape)
+                                )
+                            }
+                            Text(
+                                text = "→ Стало:",
+                                style = MaterialTheme.typography.labelSmall.copy(color = TextMuted)
+                            )
+                            resolvedPalette.colors.take(3).forEach { adjC ->
+                                Box(
+                                    modifier = Modifier
+                                        .size(10.dp)
+                                        .clip(CircleShape)
+                                        .background(adjC)
+                                        .border(0.5.dp, Color.White.copy(alpha = 0.35f), CircleShape)
+                                )
+                            }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            if (styleConfig.lyricsReadabilityGuard == LyricsReadabilityGuard.AUTO) {
+                                Surface(
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = SecondaryGlass,
+                                    border = BorderStroke(0.5.dp, SpecularStroke),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .clickable {
+                                            onUpdateStyle {
+                                                it.copy(
+                                                    lyricsReadabilityGuard = LyricsReadabilityGuard.SOFT,
+                                                    lyricsAdaptiveContrastEnabled = true
+                                                )
+                                            }
+                                        }
+                                        .testTag("lyrics_notice_soft_btn")
+                                ) {
+                                    Text(
+                                        text = "Мягкая",
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            color = TextPrimary,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                    )
+                                }
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = SemanticAmber.copy(alpha = 0.18f),
+                                border = BorderStroke(0.5.dp, SemanticAmber.copy(alpha = 0.50f)),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .clickable {
+                                        onUpdateStyle {
+                                            it.copy(
+                                                lyricsReadabilityGuard = LyricsReadabilityGuard.OFF,
+                                                lyricsAdaptiveContrastEnabled = false
+                                            )
+                                        }
+                                    }
+                                    .testTag("lyrics_notice_off_btn")
+                            ) {
+                                Text(
+                                    text = "Выкл защиту",
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        color = Color(0xFFFDE68A),
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -1425,6 +1721,8 @@ internal fun LyricsColorSettingsSection(
             CustomLyricsColorEditor(
                 stopsHex = styleConfig.lyricsCustomColorsHex,
                 accentColor = accentColor,
+                isReadabilityModified = resolvedPalette.isReadabilityModified,
+                guardLabel = styleConfig.lyricsReadabilityGuard.label,
                 onStopsChanged = { nextStops ->
                     onUpdateStyle { it.copy(lyricsCustomColorsHex = nextStops) }
                 }
@@ -1503,10 +1801,33 @@ internal fun LyricsColorSettingsSection(
 
         // 3-Way Readability Guard Selector
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text(
-                text = "Защита читаемости (контраст к фону)",
-                style = MaterialTheme.typography.labelMedium.copy(color = TextMuted)
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Защита читаемости (контраст к фону)",
+                    style = MaterialTheme.typography.labelMedium.copy(color = TextMuted)
+                )
+                if (resolvedPalette.isReadabilityModified) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = SemanticAmber.copy(alpha = 0.14f),
+                        border = BorderStroke(0.5.dp, SemanticAmber.copy(alpha = 0.45f)),
+                        modifier = Modifier.testTag("lyrics_guard_active_status_chip")
+                    ) {
+                        Text(
+                            text = "Влияет сейчас",
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                color = Color(0xFFFDE68A),
+                                fontWeight = FontWeight.Medium
+                            )
+                        )
+                    }
+                }
+            }
             FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1609,6 +1930,8 @@ internal fun LyricsColorSettingsSection(
 private fun CustomLyricsColorEditor(
     stopsHex: List<String>,
     accentColor: Color,
+    isReadabilityModified: Boolean = false,
+    guardLabel: String = "",
     onStopsChanged: (List<String>) -> Unit
 ) {
     val safeStops = stopsHex.ifEmpty { listOf("#38BDF8") }.take(3)
@@ -1629,10 +1952,25 @@ private fun CustomLyricsColorEditor(
             modifier = Modifier.padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Text(
-                text = "Готовые пресеты",
-                style = MaterialTheme.typography.labelMedium.copy(color = TextMuted)
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Готовые пресеты",
+                    style = MaterialTheme.typography.labelMedium.copy(color = TextMuted)
+                )
+                if (isReadabilityModified) {
+                    Text(
+                        text = "Адаптировано защитой ($guardLabel)",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            color = Color(0xFFFDE68A),
+                            fontWeight = FontWeight.Medium
+                        )
+                    )
+                }
+            }
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -1644,7 +1982,11 @@ private fun CustomLyricsColorEditor(
                         color = if (isPresetSelected) accentColor.copy(alpha = 0.18f) else SecondaryGlass,
                         border = BorderStroke(
                             0.75.dp,
-                            if (isPresetSelected) accentColor.copy(alpha = 0.5f) else SpecularStroke
+                            when {
+                                isPresetSelected && isReadabilityModified -> SemanticAmber.copy(alpha = 0.60f)
+                                isPresetSelected -> accentColor.copy(alpha = 0.5f)
+                                else -> SpecularStroke
+                            }
                         ),
                         modifier = Modifier
                             .clip(RoundedCornerShape(999.dp))
@@ -1680,6 +2022,14 @@ private fun CustomLyricsColorEditor(
                                     fontWeight = if (isPresetSelected) FontWeight.SemiBold else FontWeight.Normal
                                 )
                             )
+                            if (isPresetSelected && isReadabilityModified) {
+                                Icon(
+                                    imageVector = Icons.Default.Shield,
+                                    contentDescription = "Изменено защитой читаемости",
+                                    tint = SemanticAmber,
+                                    modifier = Modifier.size(11.dp)
+                                )
+                            }
                         }
                     }
                 }
@@ -1692,8 +2042,14 @@ private fun CustomLyricsColorEditor(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Цвета (${safeStops.size}/3)",
-                    style = MaterialTheme.typography.labelMedium.copy(color = TextMuted)
+                    text = if (isReadabilityModified) {
+                        "Цвета (${safeStops.size}/3) • изменены защитой"
+                    } else {
+                        "Цвета (${safeStops.size}/3)"
+                    },
+                    style = MaterialTheme.typography.labelMedium.copy(
+                        color = if (isReadabilityModified) Color(0xFFFDE68A) else TextMuted
+                    )
                 )
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
