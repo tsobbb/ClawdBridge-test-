@@ -145,3 +145,14 @@ dependencies {
   // "ksp"(libs.androidx.room.compiler)
   // "ksp"(libs.moshi.kotlin.codegen)
 }
+
+tasks.register("exportMainApk") {
+  dependsOn("assembleDebug")
+  val srcApk = layout.buildDirectory.file("outputs/apk/debug/app-debug.apk")
+  val destApk = rootProject.layout.projectDirectory.file("ClawdBridge.apk")
+  inputs.file(srcApk)
+  outputs.file(destApk)
+  doLast {
+    srcApk.get().asFile.copyTo(destApk.asFile, overwrite = true)
+  }
+}
