@@ -1,7 +1,8 @@
 package com.example.ui.components
 
-import android.graphics.RuntimeShader
-import android.os.Build
+import android.graphics.LinearGradient
+import android.graphics.Matrix
+import android.graphics.Shader
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
@@ -60,6 +61,7 @@ import androidx.compose.ui.graphics.TileMode
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -527,40 +529,12 @@ internal fun computeKineticImpulse(progress: Float): Float {
     return (shaped * (0.55f + 0.55f * attackBoost)).coerceIn(0f, 1f)
 }
 
-private const val LYRICS_TEXT_GRADIENT_AGSL = """
-uniform float2 uResolution;
-uniform float uPhase;
-uniform float3 uColor0;
-uniform float3 uColor1;
-uniform float3 uColor2;
-
-half4 main(float2 fragCoord) {
-    float2 safeRes = float2(max(uResolution.x, 1.0), max(uResolution.y, 1.0));
-    float2 uv = fragCoord / safeRes;
-    float wave = uv.x * 0.85 + uv.y * 0.25 + uPhase;
-    // Smooth mirrored cycle 0 -> 1 -> 0 so colors loop seamlessly forever
-    float tri = abs(fract(wave * 0.5) * 2.0 - 1.0);
-    float3 col = tri < 0.5
-        ? mix(uColor0, uColor1, smoothstep(0.0, 0.5, tri))
-        : mix(uColor1, uColor2, smoothstep(0.5, 1.0, tri));
-    return half4(clamp(col, float3(0.0), float3(1.0)), 1.0);
-}
-"""
-
 internal class LyricsGradientPainter(
     private val colors: List<Color>,
-    private val shimmerEnabled: Boolean,
+    val shimmerEnabled: Boolean,
     private val shimmerSpeed: Float,
     private val timeSecondsState: State<Float>
 ) {
-    private val runtimeShader: RuntimeShader? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        runCatching { RuntimeShader(LYRICS_TEXT_GRADIENT_AGSL) }.getOrNull()
-    } else {
-        null
-    }
-    private val shaderBrush: ShaderBrush? = runtimeShader?.let { ShaderBrush(it) }
-    private var shaderFailed = false
-
     private val c0: Color = colors.getOrElse(0) { Color.White }
     private val c1: Color = colors.getOrElse(1) { c0 }
     private val c2: Color = colors.getOrElse(2) { c0 }
@@ -571,48 +545,69 @@ internal class LyricsGradientPainter(
         else -> listOf(c0, lerp(c0, Color.White, 0.28f), c0)
     }
 
+    private val mirrorStopArgb: IntArray = mirrorCycleColors.map { it.toArgb() }.toIntArray()
+    private val shaderMatrix = Matrix()
+    private var cachedSpan = -1f
+    private var cachedHeight = -1f
+    private var cachedLinearShader: LinearGradient? = null
+    private var cachedShaderBrush: ShaderBrush? = null
+
+    /**
+     * Direct static Brush for Compose TextStyle(brush = ...) when shimmer is disabled,
+     * eliminating CompositingStrategy.Offscreen saveLayers on inactive & static lines.
+     */
+    val staticTextBrush: Brush? = if (colors.size >= 2 && !shimmerEnabled) {
+        Brush.horizontalGradient(
+            colors = mirrorCycleColors,
+            tileMode = TileMode.Mirror
+        )
+    } else {
+        null
+    }
+
     val requiresShaderFill: Boolean
         get() = colors.size >= 2 || shimmerEnabled
+
+    private fun obtainLinearShader(w: Float, h: Float): Pair<LinearGradient, ShaderBrush> {
+        val span = max(w * 0.92f, 120f)
+        val existing = cachedLinearShader
+        val existingBrush = cachedShaderBrush
+        if (existing != null && existingBrush != null && abs(span - cachedSpan) < 1f && abs(h - cachedHeight) < 1f) {
+            return existing to existingBrush
+        }
+        val grad = LinearGradient(
+            0f,
+            0f,
+            span,
+            h * 0.35f,
+            mirrorStopArgb,
+            null,
+            Shader.TileMode.MIRROR
+        )
+        val brush = ShaderBrush(grad)
+        cachedSpan = span
+        cachedHeight = h
+        cachedLinearShader = grad
+        cachedShaderBrush = brush
+        return grad to brush
+    }
 
     fun DrawScope.drawTextGradientFill(blendMode: BlendMode = BlendMode.SrcIn) {
         val w = size.width.coerceAtLeast(1f)
         val h = size.height.coerceAtLeast(1f)
-        val phase = if (shimmerEnabled) {
-            (timeSecondsState.value * shimmerSpeed * 0.42f) % 200f
+        val (shader, brush) = obtainLinearShader(w, h)
+        if (shimmerEnabled) {
+            // Read timeSecondsState ONLY in draw phase and shift gradient via Shader.setLocalMatrix (zero allocations)
+            val span = max(w * 0.92f, 120f)
+            val phase = (timeSecondsState.value * shimmerSpeed * 0.42f) % 200f
+            val shift = phase * span * 0.5f
+            shaderMatrix.setTranslate(-shift, 0f)
+            shader.setLocalMatrix(shaderMatrix)
         } else {
-            0f
+            shaderMatrix.reset()
+            shader.setLocalMatrix(shaderMatrix)
         }
-
-        val shader = if (!shaderFailed) runtimeShader else null
-        val brush = if (!shaderFailed) shaderBrush else null
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && shader != null && brush != null) {
-            val drawn = try {
-                shader.setFloatUniform("uResolution", w, h)
-                shader.setFloatUniform("uPhase", phase)
-                shader.setFloatUniform("uColor0", c0.red, c0.green, c0.blue)
-                shader.setFloatUniform("uColor1", c1.red, c1.green, c1.blue)
-                shader.setFloatUniform("uColor2", c2.red, c2.green, c2.blue)
-                drawRect(brush = brush, blendMode = blendMode)
-                true
-            } catch (_: Throwable) {
-                shaderFailed = true
-                false
-            }
-            if (drawn) return
-        }
-
-        // API < 33 or fallback: GPU LinearGradient with TileMode.Mirror (zero Bitmaps)
-        val span = max(w * 0.92f, 120f)
-        val shift = if (shimmerEnabled) (phase * span * 0.5f) else 0f
-        drawRect(
-            brush = Brush.linearGradient(
-                colors = mirrorCycleColors,
-                start = Offset(-shift, 0f),
-                end = Offset(span - shift, h * 0.35f),
-                tileMode = TileMode.Mirror
-            ),
-            blendMode = blendMode
-        )
+        drawRect(brush = brush, blendMode = blendMode)
     }
 }
 
@@ -621,9 +616,11 @@ internal fun rememberLyricsGradientPainter(
     palette: ResolvedLyricsPalette,
     shimmerEnabled: Boolean,
     shimmerSpeed: Float,
-    timeSecondsState: State<Float>
+    timeSecondsState: State<Float>,
+    isActive: Boolean = true
 ): LyricsGradientPainter {
-    val activeColors = if (shimmerEnabled && palette.colors.size == 1) {
+    val activeShimmer = isActive && shimmerEnabled
+    val activeColors = if (activeShimmer && palette.colors.size == 1) {
         val base = palette.colors.first()
         val lum = relativeLuminance(base)
         val secondary = if (lum < 0.25f) {
@@ -635,10 +632,10 @@ internal fun rememberLyricsGradientPainter(
     } else {
         palette.colors
     }
-    return remember(activeColors, shimmerEnabled, shimmerSpeed, timeSecondsState) {
+    return remember(activeColors, activeShimmer, shimmerSpeed, timeSecondsState) {
         LyricsGradientPainter(
             colors = activeColors,
-            shimmerEnabled = shimmerEnabled,
+            shimmerEnabled = activeShimmer,
             shimmerSpeed = shimmerSpeed,
             timeSecondsState = timeSecondsState
         )

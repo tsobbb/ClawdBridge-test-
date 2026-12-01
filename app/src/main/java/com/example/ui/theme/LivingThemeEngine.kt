@@ -1335,11 +1335,11 @@ internal fun computeAppleLiquidSampleLayers(t: Float): List<AppleLiquidLayerSamp
 
 /**
  * Apple Music Fluid Artwork AGSL shader (API 33+):
+ *  - Rendered at 1/5 screen resolution (~104K px vs 2.6M px) and bilinearly upscaled by GPU (25x lighter)
  *  - Samples 128x128 smooth contrastive cover map via TileMode.MIRROR BitmapShader (bilinear filtered)
  *  - Mixes 4 independent multi-scale warped & counter-drifting layers with sharpened wave masks
  *    so dark shadows remain deep (~#040407) instead of collapsing into flat mid-gray
  *  - Preserves vivid colors via S-curve + vibrancy boost + soft highlight knee (maxLuma ~0.58-0.64)
- *  - Strictly 1:1 native screen-coordinate TPDF triangular dithering (+/- 1.2 / 255.0)
  */
 private const val APPLE_MUSIC_LIQUID_AGSL = """
 uniform float2 uResolution;
@@ -1351,12 +1351,6 @@ uniform float4 uLayer1;
 uniform float4 uLayer2;
 uniform float4 uLayer3;
 uniform float2 uTone;
-
-float hash12(float2 p) {
-    float3 p3 = fract(float3(p.xyx) * 0.1031);
-    p3 += dot(p3, p3.yzx + 33.33);
-    return fract((p3.x + p3.y) * p3.z);
-}
 
 float2 mapSampleCoord(float2 warpedP, float4 layer, float2 mapSize) {
     float2 r = float2(
@@ -1428,11 +1422,6 @@ half4 main(float2 fragCoord) {
     half lumScale = outLum > half(0.001) ? (targetLum / outLum) : half(1.0);
     col = clamp(col * lumScale, half3(0.0), half3(1.0));
 
-    // 1:1 native screen-coordinate triangular PDF dither (+/- 1.2 / 255.0)
-    float n1 = hash12(fragCoord);
-    float n2 = hash12(fragCoord + float2(19.37, 47.13));
-    half dither = half((n1 + n2 - 1.0) * (1.2 / 255.0));
-    col = clamp(col + half3(dither), half3(0.0), half3(1.0));
     return half4(col, half(1.0));
 }
 """
@@ -1484,12 +1473,25 @@ internal fun AppleMusicCoverBackdrop(
         }
     }
 
-    Box(
+    BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
             .background(Color(0xFF030406))
     ) {
-        Canvas(modifier = Modifier.fillMaxSize()) {
+        val lowW = (maxWidth / 5f).coerceAtLeast(72.dp)
+        val lowH = (maxHeight / 5f).coerceAtLeast(120.dp)
+
+        // Render liquid fluid shader at renderScale = 1/5 and upscale smoothly on GPU for 90+ FPS on Adreno 610
+        Canvas(
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .requiredSize(width = lowW, height = lowH)
+                .graphicsLayer {
+                    scaleX = 5.05f
+                    scaleY = 5.05f
+                    transformOrigin = TransformOrigin(0f, 0f)
+                }
+        ) {
             val w = size.width
             val h = size.height
             if (w <= 0f || h <= 0f) return@Canvas
