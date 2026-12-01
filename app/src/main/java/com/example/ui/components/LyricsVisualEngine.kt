@@ -190,6 +190,149 @@ internal fun computeCoverBrightnessScore(
     return max(texScore, texScore * 0.52f + paletteScore * 0.48f).coerceIn(0f, 1f)
 }
 
+internal fun describeActiveBackdropName(
+    backgroundMode: PlayerBackgroundMode,
+    backgroundStyle: BackgroundStyle
+): String = when (backgroundMode) {
+    PlayerBackgroundMode.BLUR -> PlayerBackgroundMode.BLUR.label
+    PlayerBackgroundMode.SOLID -> PlayerBackgroundMode.SOLID.label
+    PlayerBackgroundMode.GRADIENT -> backgroundStyle.label
+}
+
+internal fun selectTextGradientStopsForActiveBackdrop(
+    backgroundMode: PlayerBackgroundMode,
+    backgroundStyle: BackgroundStyle,
+    hasMedia: Boolean,
+    playerAccent: Color,
+    dot1: Color,
+    dot2: Color,
+    dot3: Color,
+    appleLiquidPalette: List<Color> = emptyList(),
+    meshSilkPalette: List<Color> = emptyList(),
+    gridNinePalette: List<Color> = emptyList(),
+    tonalStops: List<Color> = emptyList(),
+    cloudPalette: List<Color> = emptyList()
+): List<Color> {
+    fun pickRichestZoneColor(zone: List<Color>, fallback: Color): Color {
+        if (zone.isEmpty()) return fallback
+        val visible = zone.filter { relativeLuminance(it) >= 0.05f }
+        val pool = visible.ifEmpty { zone }
+        return pool.maxByOrNull { c ->
+            val lch = ContrastGuard.rgbToOklch(c.toRgbInt())
+            lch.c * 2.1f + relativeLuminance(c) * 0.45f
+        } ?: fallback
+    }
+
+    fun ensureThreeDistinctStops(candidates: List<Color>, accentFallback: Color): List<Color> {
+        val unique = candidates.distinctBy { it.toRgbInt() }
+        return when {
+            unique.size >= 3 -> unique.take(3)
+            unique.size == 2 -> listOf(unique[0], unique[1], lerp(unique[0], accentFallback, 0.55f))
+            else -> {
+                val base = unique.firstOrNull() ?: accentFallback
+                val hsl = ContrastGuard.rgbToHsl(base.toRgbInt())
+                if (hsl.s < 0.08f) {
+                    listOf(Color(0xFFFFFFFF), Color(0xFFD1D5DB), Color(0xFF94A3B8))
+                } else {
+                    listOf(
+                        base,
+                        ContrastGuard.hslToRgb(hsl.h, hsl.s.coerceIn(0.45f, 0.90f), 0.78f).rgbToComposeColor(),
+                        ContrastGuard.hslToRgb(hsl.h, hsl.s.coerceIn(0.42f, 0.88f), 0.56f).rgbToComposeColor()
+                    )
+                }
+            }
+        }
+    }
+
+    if (backgroundMode == PlayerBackgroundMode.SOLID) {
+        return if (!hasMedia) {
+            listOf(Color(0xFF34D399), Color(0xFF6EE7B7), Color(0xFF10B981))
+        } else {
+            val base = dot1
+            val hsl = ContrastGuard.rgbToHsl(base.toRgbInt())
+            if (hsl.s < 0.08f) {
+                listOf(Color(0xFFFFFFFF), Color(0xFFE5E7EB), Color(0xFFCBD5E1))
+            } else {
+                listOf(
+                    base,
+                    lerp(playerAccent, Color.White, 0.36f),
+                    ContrastGuard.hslToRgb(hsl.h, (hsl.s * 0.92f).coerceIn(0.40f, 0.90f), 0.60f).rgbToComposeColor()
+                )
+            }
+        }
+    }
+
+    val effectiveStyle = if (backgroundMode == PlayerBackgroundMode.BLUR) {
+        BackgroundStyle.BLUR
+    } else {
+        backgroundStyle
+    }
+
+    return when (effectiveStyle) {
+        BackgroundStyle.PURE_BLACK -> {
+            // Pure obsidian background has no colored gradient -> sleek silver-pearl gradient on black
+            listOf(Color(0xFFFFFFFF), Color(0xFFD8DEE9), Color(0xFF94A3B8))
+        }
+
+        BackgroundStyle.APPLE_MUSIC -> {
+            val raw = if (appleLiquidPalette.size >= 5) {
+                listOf(appleLiquidPalette[1], appleLiquidPalette[4], appleLiquidPalette[2])
+            } else if (!hasMedia) {
+                listOf(Color(0xFF145E52), Color(0xFF5644B8), Color(0xFF25488E))
+            } else {
+                listOf(dot1, lerp(playerAccent, Color.White, 0.25f), dot2)
+            }
+            ensureThreeDistinctStops(raw, playerAccent)
+        }
+
+        BackgroundStyle.MESH_SILK -> {
+            val silkDom = meshSilkPalette.getOrElse(1) { dot1 }
+            val silkSec = meshSilkPalette.getOrElse(2) { dot2 }
+            val silkHi = meshSilkPalette.getOrElse(4) { playerAccent }
+            val raw = if (gridNinePalette.size >= 9) {
+                val top = pickRichestZoneColor(gridNinePalette.take(3), silkDom)
+                val mid = pickRichestZoneColor(
+                    listOf(silkHi, gridNinePalette[4], gridNinePalette[3], gridNinePalette[5]),
+                    silkHi
+                )
+                val bot = pickRichestZoneColor(
+                    gridNinePalette.drop(6).take(3) + listOf(silkSec),
+                    silkSec
+                )
+                listOf(top, mid, bot)
+            } else if (meshSilkPalette.size >= 5) {
+                listOf(silkDom, silkHi, silkSec)
+            } else if (!hasMedia) {
+                listOf(Color(0xFF1A7365), Color(0xFF6B52C8), Color(0xFF2B529E))
+            } else {
+                listOf(dot1, dot3, dot2)
+            }
+            ensureThreeDistinctStops(raw, silkHi)
+        }
+
+        BackgroundStyle.TONAL -> {
+            val raw = when {
+                tonalStops.size >= 7 -> listOf(tonalStops[2], tonalStops[4], tonalStops[6])
+                tonalStops.size >= 5 -> listOf(tonalStops[1], tonalStops[2], tonalStops[3])
+                !hasMedia -> listOf(Color(0xFF144B43), Color(0xFF214A88), Color(0xFF251E4C))
+                else -> listOf(dot1, lerp(dot1, dot3, 0.5f), dot3)
+            }
+            ensureThreeDistinctStops(raw, playerAccent)
+        }
+
+        BackgroundStyle.BLUR -> {
+            val raw = if (hasMedia) {
+                listOf(dot1, dot2, dot3)
+            } else if (cloudPalette.size >= 4) {
+                listOf(cloudPalette[0], cloudPalette[1], cloudPalette[3])
+            } else {
+                listOf(Color(0xFF34D399), Color(0xFF60A5FA), Color(0xFFC084FC))
+            }
+            ensureThreeDistinctStops(raw, playerAccent)
+        }
+    }
+}
+
 internal fun resolveLyricsPalette(
     styleConfig: PlayerStyleConfig,
     hasMedia: Boolean,
@@ -203,7 +346,12 @@ internal fun resolveLyricsPalette(
     backgroundStyle: BackgroundStyle,
     backdropMeanLuminance: Float,
     backdropBrightFraction: Float,
-    backdropPeakLuminance: Float
+    backdropPeakLuminance: Float,
+    appleLiquidPalette: List<Color> = emptyList(),
+    meshSilkPalette: List<Color> = emptyList(),
+    gridNinePalette: List<Color> = emptyList(),
+    tonalStops: List<Color> = emptyList(),
+    cloudPalette: List<Color> = emptyList()
 ): ResolvedLyricsPalette {
     val paletteHexes = buildList {
         addAll(extendedColorsHex)
@@ -346,42 +494,44 @@ internal fun resolveLyricsPalette(
         }
 
         LyricsColorMode.COVER_GRADIENT -> {
-            val baseDots = if (hasMedia) {
-                listOf(dot1, dot2, dot3).distinctBy { it.toRgbInt() }
-            } else {
-                listOf(Color(0xFF34D399), Color(0xFF60A5FA), Color(0xFFC084FC))
-            }
-            val rawStops = when {
-                baseDots.size >= 3 -> baseDots.take(3)
-                baseDots.size == 2 -> listOf(baseDots[0], baseDots[1], lerp(baseDots[0], playerAccent, 0.55f))
-                else -> {
-                    val hsl = ContrastGuard.rgbToHsl(playerAccent.toRgbInt())
-                    listOf(
-                        playerAccent,
-                        ContrastGuard.hslToRgb((hsl.h + 28f) % 360f, hsl.s.coerceIn(0.45f, 0.90f), 0.72f).rgbToComposeColor(),
-                        ContrastGuard.hslToRgb((hsl.h + 332f) % 360f, hsl.s.coerceIn(0.45f, 0.90f), 0.68f).rgbToComposeColor()
-                    )
-                }
-            }
+            val rawStops = selectTextGradientStopsForActiveBackdrop(
+                backgroundMode = styleConfig.backgroundMode,
+                backgroundStyle = backgroundStyle,
+                hasMedia = hasMedia,
+                playerAccent = playerAccent,
+                dot1 = dot1,
+                dot2 = dot2,
+                dot3 = dot3,
+                appleLiquidPalette = appleLiquidPalette,
+                meshSilkPalette = meshSilkPalette,
+                gridNinePalette = gridNinePalette,
+                tonalStops = tonalStops,
+                cloudPalette = cloudPalette
+            )
 
-            val darkStops = adaptiveContrast && prefersDarkOnBackdrop
+            val isPureBlackGradient = styleConfig.backgroundMode == PlayerBackgroundMode.GRADIENT &&
+                backgroundStyle == BackgroundStyle.PURE_BLACK
+            val darkStops = !isPureBlackGradient && adaptiveContrast && prefersDarkOnBackdrop
             val adjustedStops = rawStops.map { stop ->
-                if (darkStops) {
-                    val hsl = ContrastGuard.rgbToHsl(stop.toRgbInt())
-                    ContrastGuard.hslToRgb(
-                        h = hsl.h,
-                        s = if (hsl.s < 0.08f) 0f else hsl.s.coerceIn(0.45f, 0.90f),
-                        l = hsl.l.coerceIn(0.10f, 0.30f)
-                    ).rgbToComposeColor()
-                } else if (adaptiveContrast) {
-                    val hsl = ContrastGuard.rgbToHsl(stop.toRgbInt())
-                    ContrastGuard.hslToRgb(
-                        h = hsl.h,
-                        s = if (hsl.s < 0.08f) 0f else hsl.s.coerceIn(0.50f, 0.92f),
-                        l = hsl.l.coerceIn(0.62f, 0.86f)
-                    ).rgbToComposeColor()
-                } else {
-                    stop
+                when {
+                    isPureBlackGradient -> stop
+                    darkStops -> {
+                        val hsl = ContrastGuard.rgbToHsl(stop.toRgbInt())
+                        ContrastGuard.hslToRgb(
+                            h = hsl.h,
+                            s = if (hsl.s < 0.08f) 0f else hsl.s.coerceIn(0.45f, 0.90f),
+                            l = (0.08f + hsl.l * 0.24f).coerceIn(0.08f, 0.32f)
+                        ).rgbToComposeColor()
+                    }
+                    adaptiveContrast -> {
+                        val hsl = ContrastGuard.rgbToHsl(stop.toRgbInt())
+                        ContrastGuard.hslToRgb(
+                            h = hsl.h,
+                            s = if (hsl.s < 0.08f) 0f else hsl.s.coerceIn(0.50f, 0.92f),
+                            l = (0.58f + hsl.l * 0.36f).coerceIn(0.60f, 0.88f)
+                        ).rgbToComposeColor()
+                    }
+                    else -> stop
                 }
             }
             val avgLum = adjustedStops.map { relativeLuminance(it) }.average().toFloat()
@@ -472,7 +622,12 @@ internal fun rememberResolvedLyricsPalette(
         livingPalette.backgroundStyle,
         livingPalette.backdropMeanLuminance,
         livingPalette.backdropBrightFraction,
-        livingPalette.backdropPeakLuminance
+        livingPalette.backdropPeakLuminance,
+        livingPalette.targetAppleLiquidPalette,
+        livingPalette.targetMeshSilkPalette,
+        livingPalette.targetGridNinePalette,
+        livingPalette.targetTonalStops,
+        livingPalette.targetCloudPalette
     ) {
         resolveLyricsPalette(
             styleConfig = styleConfig,
@@ -487,7 +642,12 @@ internal fun rememberResolvedLyricsPalette(
             backgroundStyle = livingPalette.backgroundStyle,
             backdropMeanLuminance = livingPalette.backdropMeanLuminance,
             backdropBrightFraction = livingPalette.backdropBrightFraction,
-            backdropPeakLuminance = livingPalette.backdropPeakLuminance
+            backdropPeakLuminance = livingPalette.backdropPeakLuminance,
+            appleLiquidPalette = livingPalette.targetAppleLiquidPalette,
+            meshSilkPalette = livingPalette.targetMeshSilkPalette,
+            gridNinePalette = livingPalette.targetGridNinePalette,
+            tonalStops = livingPalette.targetTonalStops,
+            cloudPalette = livingPalette.targetCloudPalette
         )
     }
 
@@ -731,22 +891,52 @@ internal fun LyricsColorSettingsSection(
             }
         }
 
-        // Live Mini Preview Card
+        // Live Mini Preview Card — reflects the currently active background gradient/mode
         val previewBackdropBrush = remember(
             resolvedPalette.isDarkText,
+            styleConfig.backgroundMode,
+            livingPalette.backgroundStyle,
             livingPalette.dot1,
             livingPalette.dot2,
-            livingPalette.cardTint
+            livingPalette.cardTint,
+            livingPalette.targetAppleLiquidPalette,
+            livingPalette.targetMeshSilkPalette,
+            livingPalette.targetTonalStops
         ) {
             if (resolvedPalette.isDarkText) {
                 val baseA = lerp(livingPalette.dot1, Color(0xFFF3F4F6), 0.35f)
                 val baseB = lerp(livingPalette.dot2, Color(0xFFE5E7EB), 0.28f)
                 Brush.linearGradient(listOf(baseA, baseB))
+            } else if (styleConfig.backgroundMode == PlayerBackgroundMode.SOLID) {
+                val solid = lerp(Color(0xFF07080B), livingPalette.cardTint, 0.72f)
+                Brush.linearGradient(listOf(solid, solid))
+            } else if (styleConfig.backgroundMode == PlayerBackgroundMode.GRADIENT &&
+                livingPalette.backgroundStyle == BackgroundStyle.PURE_BLACK
+            ) {
+                Brush.linearGradient(listOf(Color(0xFF060709), Color(0xFF0B0D12)))
             } else {
+                val previewPair = when {
+                    styleConfig.backgroundMode == PlayerBackgroundMode.GRADIENT &&
+                        livingPalette.backgroundStyle == BackgroundStyle.APPLE_MUSIC &&
+                        livingPalette.targetAppleLiquidPalette.size >= 5 -> {
+                        livingPalette.targetAppleLiquidPalette[1] to livingPalette.targetAppleLiquidPalette[2]
+                    }
+                    styleConfig.backgroundMode == PlayerBackgroundMode.GRADIENT &&
+                        livingPalette.backgroundStyle == BackgroundStyle.MESH_SILK &&
+                        livingPalette.targetMeshSilkPalette.size >= 5 -> {
+                        livingPalette.targetMeshSilkPalette[1] to livingPalette.targetMeshSilkPalette[2]
+                    }
+                    styleConfig.backgroundMode == PlayerBackgroundMode.GRADIENT &&
+                        livingPalette.backgroundStyle == BackgroundStyle.TONAL &&
+                        livingPalette.targetTonalStops.size >= 7 -> {
+                        livingPalette.targetTonalStops[2] to livingPalette.targetTonalStops[6]
+                    }
+                    else -> livingPalette.dot1 to livingPalette.dot2
+                }
                 Brush.linearGradient(
                     listOf(
-                        lerp(Color(0xFF0B0E14), livingPalette.dot1, 0.32f),
-                        lerp(Color(0xFF10141E), livingPalette.dot2, 0.28f)
+                        lerp(Color(0xFF0B0E14), previewPair.first, 0.36f),
+                        lerp(Color(0xFF10141E), previewPair.second, 0.32f)
                     )
                 )
             }
@@ -822,6 +1012,17 @@ internal fun LyricsColorSettingsSection(
                         .testTag("lyrics_color_mode_chip_$idx")
                 )
             }
+        }
+
+        if (styleConfig.lyricsColorMode == LyricsColorMode.COVER_GRADIENT) {
+            val activeBackdropLabel = describeActiveBackdropName(
+                backgroundMode = styleConfig.backgroundMode,
+                backgroundStyle = livingPalette.backgroundStyle
+            )
+            Text(
+                text = "Градиент текста повторяет активный фон: $activeBackdropLabel",
+                style = MaterialTheme.typography.bodySmall.copy(color = TextMuted)
+            )
         }
 
         // Cover Accent Options

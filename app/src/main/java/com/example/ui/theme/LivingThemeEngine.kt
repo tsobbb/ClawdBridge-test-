@@ -29,15 +29,17 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Paint
-import androidx.compose.ui.graphics.ShaderBrush
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
@@ -45,6 +47,7 @@ import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.max as maxDp
@@ -397,7 +400,12 @@ data class LivingPaletteState(
     internal val gridColorStates: List<State<Color>>,
     internal val appleLiquidColorStates: List<State<Color>> = extendedColorStates,
     internal val appleLiquidColorMap: Bitmap? = null,
-    internal val appleLiquidColorImage: ImageBitmap? = null
+    internal val appleLiquidColorImage: ImageBitmap? = null,
+    internal val targetCloudPalette: List<Color> = emptyList(),
+    internal val targetMeshSilkPalette: List<Color> = emptyList(),
+    internal val targetGridNinePalette: List<Color> = emptyList(),
+    internal val targetAppleLiquidPalette: List<Color> = emptyList(),
+    internal val targetTonalStops: List<Color> = emptyList()
 )
 
 @Composable
@@ -690,6 +698,33 @@ fun rememberLivingPaletteState(
         }
     }
 
+    val tonalVibrancySteps = remember(clampedVibrancyFloat) {
+        (clampedVibrancyFloat * 25f).roundToInt()
+    }
+    val targetTonalStops = remember(
+        targetGrid9,
+        targetExtended6,
+        targetClouds,
+        isTrackActive,
+        tonalVibrancySteps
+    ) {
+        val vib = tonalVibrancySteps / 25f
+        val zones = selectTonalFourZoneColors(
+            gridColors = targetGrid9,
+            extendedColors = targetExtended6,
+            cloudColors = targetClouds,
+            isTrackActive = isTrackActive
+        )
+        buildTonalOklabGradientStops(
+            topDominant = zones.upperTone,
+            opposingAccent = zones.lowerSecondary,
+            luminousEdge = zones.centerAccent,
+            vibrancyFloat = vib,
+            deepBase = zones.deepBase,
+            centerAccent = zones.centerAccent
+        )
+    }
+
     return LivingPaletteState(
         playerAccent = playerAccent,
         dot1 = dot1,
@@ -713,7 +748,12 @@ fun rememberLivingPaletteState(
         gridColorStates = gridStates,
         appleLiquidColorStates = appleLiquidStates,
         appleLiquidColorMap = preparedLiquidColorMap.bitmap,
-        appleLiquidColorImage = preparedLiquidColorMap.image
+        appleLiquidColorImage = preparedLiquidColorMap.image,
+        targetCloudPalette = targetClouds,
+        targetMeshSilkPalette = targetExtended6,
+        targetGridNinePalette = targetGrid9,
+        targetAppleLiquidPalette = targetAppleLiquid6,
+        targetTonalStops = targetTonalStops
     )
 }
 
@@ -1211,6 +1251,10 @@ half4 main(float2 fragCoord) {
     float3 lin = catmull3(r0, r1, r2, q.y);
     float3 mesh = sqrt(clamp(lin, float3(0.0), float3(1.0)));
 
+    // Single-pass 3-instruction IGN micro-dither (eliminates 8-bit OLED banding without extra full-screen pass)
+    float ign = fract(52.9829189 * fract(dot(fragCoord, float2(0.06711056, 0.00583715))));
+    mesh = clamp(mesh + (ign - 0.5) * (0.50 / 255.0), float3(0.0), float3(1.0));
+
     return half4(half3(mesh), half(1.0));
 }
 """
@@ -1279,109 +1323,112 @@ private fun HypnoticMeshSilkBackdrop(
             null
         }
     }
-    val shaderBrush = remember(runtimeShader) {
-        runtimeShader?.let { ShaderBrush(it) }
-    }
-    val ditherBrush = remember {
-        runCatching {
-            val tile = buildTpdfMicroNoiseBitmap(128)
-            ShaderBrush(BitmapShader(tile, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT))
-        }.getOrNull()
+    val shaderPaint = remember(runtimeShader) {
+        runtimeShader?.let { rs ->
+            Paint().apply {
+                filterQuality = FilterQuality.High
+                asFrameworkPaint().apply {
+                    isFilterBitmap = true
+                    isAntiAlias = true
+                    isDither = true
+                    shader = rs
+                }
+            }
+        }
     }
 
+    // Single-pass 1/6-resolution real GPU Offscreen surface upscaled with hardware bilinear filtering (zero vignette, zero 1:1 noise pass)
     BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
-            .background(Color(0xFF060709))
+            .clipToBounds()
     ) {
-        val lowW = (maxWidth / 6f).coerceAtLeast(60.dp)
-        val lowH = (maxHeight / 6f).coerceAtLeast(100.dp)
+        val lowW = (maxWidth / 6f).coerceAtLeast(48.dp)
+        val lowH = (maxHeight / 6f).coerceAtLeast(80.dp)
+        val fillScaleX = (maxWidth / lowW).coerceAtLeast(1f) * 1.015f
+        val fillScaleY = (maxHeight / lowH).coerceAtLeast(1f) * 1.015f
 
-        // Render true 3x3 real-sector C1 Mesh Silk on a 1/6 resolution surface scaled smoothly 6.05x on GPU
-        Canvas(
+        Box(
             modifier = Modifier
                 .align(Alignment.TopStart)
                 .requiredSize(width = lowW, height = lowH)
                 .graphicsLayer {
-                    scaleX = 6.05f
-                    scaleY = 6.05f
+                    compositingStrategy = CompositingStrategy.Offscreen
+                    scaleX = fillScaleX
+                    scaleY = fillScaleY
                     transformOrigin = TransformOrigin(0f, 0f)
                 }
-        ) {
-            val w = size.width
-            val h = size.height
-            if (w <= 0f || h <= 0f) return@Canvas
+                .drawBehind {
+                    val w = size.width
+                    val h = size.height
+                    if (w <= 0f || h <= 0f) return@drawBehind
 
-            val g0 = grid[0].value
-            val g1 = grid[1].value
-            val g2 = grid[2].value
-            val g3 = grid[3].value
-            val g4 = grid[4].value
-            val g5 = grid[5].value
-            val g6 = grid[6].value
-            val g7 = grid[7].value
-            val g8 = grid[8].value
-            val t = tState.value
+                    val g0 = grid[0].value
+                    val g1 = grid[1].value
+                    val g2 = grid[2].value
+                    val g3 = grid[3].value
+                    val g4 = grid[4].value
+                    val g5 = grid[5].value
+                    val g6 = grid[6].value
+                    val g7 = grid[7].value
+                    val g8 = grid[8].value
+                    val t = tState.value
 
-            val shader = if (!shaderFailed) runtimeShader else null
-            val brush = if (!shaderFailed) shaderBrush else null
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && shader != null && brush != null) {
-                val drawn = try {
-                    shader.setFloatUniform("uResolution", w, h)
-                    shader.setFloatUniform("uTime", t)
-                    shader.setFloatUniform("uG0", g0.red, g0.green, g0.blue)
-                    shader.setFloatUniform("uG1", g1.red, g1.green, g1.blue)
-                    shader.setFloatUniform("uG2", g2.red, g2.green, g2.blue)
-                    shader.setFloatUniform("uG3", g3.red, g3.green, g3.blue)
-                    shader.setFloatUniform("uG4", g4.red, g4.green, g4.blue)
-                    shader.setFloatUniform("uG5", g5.red, g5.green, g5.blue)
-                    shader.setFloatUniform("uG6", g6.red, g6.green, g6.blue)
-                    shader.setFloatUniform("uG7", g7.red, g7.green, g7.blue)
-                    shader.setFloatUniform("uG8", g8.red, g8.green, g8.blue)
-                    drawRect(brush = brush)
-                    true
-                } catch (_: Throwable) {
-                    shaderFailed = true
-                    false
-                }
-                if (drawn) return@Canvas
-            }
+                    val shader = if (!shaderFailed) runtimeShader else null
+                    val paint = if (!shaderFailed) shaderPaint else null
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && shader != null && paint != null) {
+                        val drawn = try {
+                            shader.setFloatUniform("uResolution", w, h)
+                            shader.setFloatUniform("uTime", t)
+                            shader.setFloatUniform("uG0", g0.red, g0.green, g0.blue)
+                            shader.setFloatUniform("uG1", g1.red, g1.green, g1.blue)
+                            shader.setFloatUniform("uG2", g2.red, g2.green, g2.blue)
+                            shader.setFloatUniform("uG3", g3.red, g3.green, g3.blue)
+                            shader.setFloatUniform("uG4", g4.red, g4.green, g4.blue)
+                            shader.setFloatUniform("uG5", g5.red, g5.green, g5.blue)
+                            shader.setFloatUniform("uG6", g6.red, g6.green, g6.blue)
+                            shader.setFloatUniform("uG7", g7.red, g7.green, g7.blue)
+                            shader.setFloatUniform("uG8", g8.red, g8.green, g8.blue)
+                            drawIntoCanvas { canvas ->
+                                canvas.drawRect(0f, 0f, w, h, paint)
+                            }
+                            true
+                        } catch (_: Throwable) {
+                            shaderFailed = true
+                            false
+                        }
+                        if (drawn) return@drawBehind
+                    }
 
-            // Crash-proof Canvas fallback built from all 9 real 3x3 sector colors
-            drawRect(
-                brush = Brush.verticalGradient(
-                    0.0f to ContrastGuard.oklabLerpColor(g0, g2, 0.5f),
-                    0.5f to g4,
-                    1.0f to ContrastGuard.oklabLerpColor(g6, g8, 0.5f)
-                )
-            )
-            val nodeX = floatArrayOf(0.14f, 0.50f, 0.86f)
-            val nodeY = floatArrayOf(0.16f, 0.50f, 0.84f)
-            val radius = max(w, h) * 0.54f
-            for (row in 0 until 3) {
-                for (col in 0 until 3) {
-                    val idx = row * 3 + col
-                    val phase = idx * 0.85f
-                    val dx = 0.08f * sin(t * 0.42f + phase)
-                    val dy = 0.07f * cos(t * 0.36f + phase * 1.1f)
-                    drawSoftCloud(
-                        center = Offset(w * (nodeX[col] + dx), h * (nodeY[row] + dy)),
-                        radius = radius,
-                        color = grid[idx].value,
-                        alpha = 0.78f,
-                        scaleX = 1.15f,
-                        scaleY = 1.05f
+                    // API < 33 fallback inside the same 1/6 offscreen layer (36x fewer fragments)
+                    drawRect(
+                        brush = Brush.verticalGradient(
+                            0.0f to ContrastGuard.oklabLerpColor(g0, g2, 0.5f),
+                            0.5f to g4,
+                            1.0f to ContrastGuard.oklabLerpColor(g6, g8, 0.5f)
+                        )
                     )
+                    val nodeX = floatArrayOf(0.14f, 0.50f, 0.86f)
+                    val nodeY = floatArrayOf(0.16f, 0.50f, 0.84f)
+                    val radius = max(w, h) * 0.54f
+                    for (row in 0 until 3) {
+                        for (col in 0 until 3) {
+                            val idx = row * 3 + col
+                            val phase = idx * 0.85f
+                            val dx = 0.08f * sin(t * 0.42f + phase)
+                            val dy = 0.07f * cos(t * 0.36f + phase * 1.1f)
+                            drawSoftCloud(
+                                center = Offset(w * (nodeX[col] + dx), h * (nodeY[row] + dy)),
+                                radius = radius,
+                                color = grid[idx].value,
+                                alpha = 0.78f,
+                                scaleX = 1.15f,
+                                scaleY = 1.05f
+                            )
+                        }
+                    }
                 }
-            }
-        }
-
-        // Native 1:1 screen-resolution TPDF micro-dither eliminating OLED banding without 6x block noise
-        if (ditherBrush != null) {
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                drawRect(brush = ditherBrush, alpha = 0.015f)
-            }
-        }
+        )
     }
 }
 
@@ -1570,10 +1617,9 @@ internal fun computeAppleLiquidTwistMotion(t: Float): AppleLiquidTwistMotionFram
 }
 
 /**
- * Real Apple Music 4-Layer + Dual-Center Gaussian Vortex Twist AGSL shader (API 33+, renderScale = 1/4):
+ * Real Apple Music 4-Layer + Dual-Center Gaussian Vortex Twist AGSL shader (API 33+, 1/5 GPU Offscreen layer):
  *  - Samples the ultra-soft 64x64 pre-blurred cover color map via BitmapShader(TileMode.MIRROR, FILTER_MODE_LINEAR)
- *  - 100% float arithmetic (no half intermediates), zero branches, zero pow/sqrt, zero sharp radius cutoffs
- *  - Smooth Gaussian twist falloff exp(-dot(d, d) / radiusSq) & smooth global C-infinity tone curve col / (1 + luma * k)
+ *  - 100% float arithmetic, zero branches, zero pow/sqrt, inline top/bottom edge scrim + IGN micro-dither in ONE pass
  */
 private const val APPLE_MUSIC_LIQUID_AGSL = """
 uniform shader uTex;
@@ -1589,6 +1635,7 @@ uniform float2 uOrb3;
 uniform float4 uTwist0;
 uniform float4 uTwist1;
 uniform float uLumaCompress;
+uniform float uEdgeScrim;
 
 float2 applyTwist(float2 p, float4 tw) {
     float2 d = p - tw.xy;
@@ -1638,39 +1685,27 @@ half4 main(float2 fragCoord) {
     col = mix(col, s2, env2);
     col = mix(col, s3, env3);
 
-    // Infinitely smooth branch-free brightness protection (eliminates jagged step cutouts)
+    // Infinitely smooth branch-free brightness protection
     float luma = max(dot(col, float3(0.2126, 0.7152, 0.0722)), 0.0);
     col = col / (1.0 + luma * max(uLumaCompress, 0.0));
-    col = clamp(col, float3(0.0), float3(1.0));
+
+    // Inline top/bottom 22% edge legibility anchor (avoids separate full-screen scrim Box pass)
+    float topFade = clamp(1.0 - uv.y / 0.22, 0.0, 1.0);
+    float botFade = clamp((uv.y - 0.78) / 0.22, 0.0, 1.0);
+    float edgeMix = clamp(
+        topFade * clamp(uEdgeScrim * 1.15, 0.03, 0.24) +
+        botFade * clamp(uEdgeScrim * 1.25, 0.04, 0.28),
+        0.0, 0.35
+    );
+    col = mix(col, float3(0.0196, 0.0196, 0.0314), edgeMix);
+
+    // Inline 3-instruction IGN micro-dither (eliminates 8-bit banding with zero extra Canvas pass)
+    float ign = fract(52.9829189 * fract(dot(fragCoord, float2(0.06711056, 0.00583715))));
+    col = clamp(col + (ign - 0.5) * (0.60 / 255.0), float3(0.0), float3(1.0));
 
     return half4(half3(col), half(1.0));
 }
 """
-
-private fun buildTpdfMicroNoiseBitmap(size: Int = 128): Bitmap {
-    val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
-    val pixels = IntArray(size * size)
-    for (y in 0 until size) {
-        val row = y * size
-        for (x in 0 until size) {
-            var h1 = x * 374761393 + y * 668265263 + 0x1357 * 1442695041
-            h1 = (h1 xor (h1 ushr 13)) * 1274126177
-            h1 = h1 xor (h1 ushr 16)
-            val u1 = (h1 and 0xFFFF) / 65536f
-
-            var h2 = x * 668265263 + y * 374761393 + 0x2468 * 1442695041
-            h2 = (h2 xor (h2 ushr 13)) * 1274126177
-            h2 = h2 xor (h2 ushr 16)
-            val u2 = (h2 and 0xFFFF) / 65536f
-
-            val tpdf = u1 + u2 - 1f
-            val v = (128f + tpdf * 127f).roundToInt().coerceIn(0, 255)
-            pixels[row + x] = (0xFF shl 24) or (v shl 16) or (v shl 8) or v
-        }
-    }
-    bmp.setPixels(pixels, 0, size, 0, 0, size, size)
-    return bmp
-}
 
 @Composable
 internal fun AppleMusicCoverBackdrop(
@@ -1716,13 +1751,6 @@ internal fun AppleMusicCoverBackdrop(
             }.getOrNull()
         }
     }
-    // 1:1 native screen-resolution 128x128 tiled monochrome micro-noise breaking AMOLED banding without magnifying grain
-    val ditherBrush = remember {
-        runCatching {
-            val tile = buildTpdfMicroNoiseBitmap(128)
-            ShaderBrush(BitmapShader(tile, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT))
-        }.getOrNull()
-    }
 
     val edgeScrimAlpha = remember(
         palette.vibrancyFloat,
@@ -1736,14 +1764,17 @@ internal fun AppleMusicCoverBackdrop(
             base.coerceIn(0.03f, 0.22f)
         }
     }
+    val vibrancyFloat = palette.vibrancyFloat
 
     BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
-            .background(Color(0xFF050508))
+            .clipToBounds()
     ) {
-        val lowW = (maxWidth / 4f).coerceAtLeast(80.dp)
-        val lowH = (maxHeight / 4f).coerceAtLeast(140.dp)
+        val lowW = (maxWidth / 5f).coerceAtLeast(48.dp)
+        val lowH = (maxHeight / 5f).coerceAtLeast(80.dp)
+        val fillScaleX = (maxWidth / lowW).coerceAtLeast(1f) * 1.015f
+        val fillScaleY = (maxHeight / lowH).coerceAtLeast(1f) * 1.015f
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             !shaderFailed &&
@@ -1752,64 +1783,72 @@ internal fun AppleMusicCoverBackdrop(
             colorMap != null &&
             bitmapShader != null
         ) {
-            // Render ultra-soft 4-layer + Gaussian-twist AGSL shader at renderScale = 1/4 with bilinear filtering
-            Canvas(
+            // Single-pass 1/5-scale real GPU Offscreen AGSL shader (zero extra background/dither/scrim passes)
+            Box(
                 modifier = Modifier
                     .align(Alignment.TopStart)
                     .requiredSize(width = lowW, height = lowH)
                     .graphicsLayer {
-                        scaleX = 4.04f
-                        scaleY = 4.04f
+                        compositingStrategy = CompositingStrategy.Offscreen
+                        scaleX = fillScaleX
+                        scaleY = fillScaleY
                         transformOrigin = TransformOrigin(0f, 0f)
                     }
-            ) {
-                val w = size.width
-                val h = size.height
-                if (w <= 0f || h <= 0f || colorMap.isRecycled) return@Canvas
+                    .drawBehind {
+                        val w = size.width
+                        val h = size.height
+                        if (w <= 0f || h <= 0f || colorMap.isRecycled) return@drawBehind
 
-                val t = tState.value
-                val motion = computeAppleLiquidTwistMotion(t)
-                val v = palette.vibrancyFloat.coerceIn(0f, 1f)
-                val lumaCompress = if (preferLightBackdrop) 0.14f else (0.42f - v * 0.14f).coerceIn(0.24f, 0.45f)
+                        val t = tState.value
+                        val motion = computeAppleLiquidTwistMotion(t)
+                        val v = vibrancyFloat.coerceIn(0f, 1f)
+                        val lumaCompress = if (preferLightBackdrop) 0.14f else (0.42f - v * 0.14f).coerceIn(0.24f, 0.45f)
 
-                val drawn = try {
-                    runtimeShader.setInputShader("uTex", bitmapShader)
-                    runtimeShader.setFloatUniform("uResolution", w, h)
-                    runtimeShader.setFloatUniform("uTexSize", colorMap.width.toFloat(), colorMap.height.toFloat())
-                    runtimeShader.setFloatUniform("uTime", t)
-                    val l0 = motion.layers[0]
-                    val l1 = motion.layers[1]
-                    val l2 = motion.layers[2]
-                    val l3 = motion.layers[3]
-                    runtimeShader.setFloatUniform("uLayer0", l0.cx, l0.cy, l0.cosScale, l0.sinScale)
-                    runtimeShader.setFloatUniform("uLayer1", l1.cx, l1.cy, l1.cosScale, l1.sinScale)
-                    runtimeShader.setFloatUniform("uLayer2", l2.cx, l2.cy, l2.cosScale, l2.sinScale)
-                    runtimeShader.setFloatUniform("uLayer3", l3.cx, l3.cy, l3.cosScale, l3.sinScale)
-                    runtimeShader.setFloatUniform("uOrb2", motion.orbiter2Offset.x, motion.orbiter2Offset.y)
-                    runtimeShader.setFloatUniform("uOrb3", motion.orbiter3Offset.x, motion.orbiter3Offset.y)
-                    runtimeShader.setFloatUniform(
-                        "uTwist0",
-                        motion.twist0.cx, motion.twist0.cy, motion.twist0.radius, motion.twist0.angleRad
-                    )
-                    runtimeShader.setFloatUniform(
-                        "uTwist1",
-                        motion.twist1.cx, motion.twist1.cy, motion.twist1.radius, motion.twist1.angleRad
-                    )
-                    runtimeShader.setFloatUniform("uLumaCompress", lumaCompress)
-                    drawIntoCanvas { canvas ->
-                        canvas.drawRect(0f, 0f, w, h, shaderPaint)
+                        val drawn = try {
+                            runtimeShader.setInputShader("uTex", bitmapShader)
+                            runtimeShader.setFloatUniform("uResolution", w, h)
+                            runtimeShader.setFloatUniform("uTexSize", colorMap.width.toFloat(), colorMap.height.toFloat())
+                            runtimeShader.setFloatUniform("uTime", t)
+                            val l0 = motion.layers[0]
+                            val l1 = motion.layers[1]
+                            val l2 = motion.layers[2]
+                            val l3 = motion.layers[3]
+                            runtimeShader.setFloatUniform("uLayer0", l0.cx, l0.cy, l0.cosScale, l0.sinScale)
+                            runtimeShader.setFloatUniform("uLayer1", l1.cx, l1.cy, l1.cosScale, l1.sinScale)
+                            runtimeShader.setFloatUniform("uLayer2", l2.cx, l2.cy, l2.cosScale, l2.sinScale)
+                            runtimeShader.setFloatUniform("uLayer3", l3.cx, l3.cy, l3.cosScale, l3.sinScale)
+                            runtimeShader.setFloatUniform("uOrb2", motion.orbiter2Offset.x, motion.orbiter2Offset.y)
+                            runtimeShader.setFloatUniform("uOrb3", motion.orbiter3Offset.x, motion.orbiter3Offset.y)
+                            runtimeShader.setFloatUniform(
+                                "uTwist0",
+                                motion.twist0.cx, motion.twist0.cy, motion.twist0.radius, motion.twist0.angleRad
+                            )
+                            runtimeShader.setFloatUniform(
+                                "uTwist1",
+                                motion.twist1.cx, motion.twist1.cy, motion.twist1.radius, motion.twist1.angleRad
+                            )
+                            runtimeShader.setFloatUniform("uLumaCompress", lumaCompress)
+                            runtimeShader.setFloatUniform("uEdgeScrim", edgeScrimAlpha)
+                            drawIntoCanvas { canvas ->
+                                canvas.drawRect(0f, 0f, w, h, shaderPaint)
+                            }
+                            true
+                        } catch (_: Throwable) {
+                            shaderFailed = true
+                            false
+                        }
+                        if (!drawn) {
+                            drawRect(liquid[0].value)
+                        }
                     }
-                    true
-                } catch (_: Throwable) {
-                    shaderFailed = true
-                    false
-                }
-                if (!drawn) {
-                    drawRect(liquid[0].value)
-                }
-            }
+            )
         } else if (colorMapImage != null) {
-            // API < 33 fallback: 4 multi-scale counter-swaying & orbiting ultra-soft color map projections
+            // API < 33 fallback: 3 GPU-composited ultra-soft color map Images (identical architecture to BLUR)
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0xFF050508))
+            )
             val baseSize = maxDp(maxWidth, maxHeight) * 1.15f
             Image(
                 bitmap = colorMapImage,
@@ -1864,44 +1903,46 @@ internal fun AppleMusicCoverBackdrop(
                         rotationZ = 22f * sin(t * 0.23f)
                     }
             )
-        } else {
-            // Idle / no decoded bitmap fallback: deep obsidian base + real palette currents
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                val w = size.width
-                val h = size.height
-                if (w <= 0f || h <= 0f) return@Canvas
-                val motion = computeAppleLiquidMotionFrame(tState.value)
-                drawRect(liquid[0].value)
-                val baseRadius = max(w, h) * 0.46f
-                fun px(nx: Float) = w * (0.5f + nx * 0.36f)
-                fun py(ny: Float) = h * (0.5f + ny * 0.36f)
-                drawSoftCloud(Offset(px(motion.x3), py(motion.y3)), baseRadius * 1.12f, liquid[3].value, 0.78f, 1.18f, 0.86f)
-                drawSoftCloud(Offset(px(motion.x1), py(motion.y1)), baseRadius * 0.96f, liquid[1].value, 0.86f, 1.22f, 0.86f)
-                drawSoftCloud(Offset(px(motion.x2), py(motion.y2)), baseRadius * 0.90f, liquid[2].value, 0.82f, 0.88f, 1.18f)
-                drawSoftCloud(Offset(px(motion.x4), py(motion.y4)), baseRadius * 0.70f, liquid[4].value, 0.56f, 0.86f, 1.14f)
-            }
-        }
-
-        // Native 1:1 device-resolution TPDF micro-dither preventing OLED 8-bit banding without 4x noise blocks
-        if (ditherBrush != null) {
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                drawRect(brush = ditherBrush, alpha = 0.015f)
-            }
-        }
-
-        // Edge-only top/bottom legibility anchor leaving center waves untouched
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(
-                    Brush.verticalGradient(
-                        0.0f to Color(0xFF050508).copy(alpha = (edgeScrimAlpha * 1.15f).coerceIn(0.03f, 0.24f)),
-                        0.22f to Color.Transparent,
-                        0.78f to Color.Transparent,
-                        1.0f to Color(0xFF050508).copy(alpha = (edgeScrimAlpha * 1.25f).coerceIn(0.04f, 0.28f))
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.verticalGradient(
+                            0.0f to Color(0xFF050508).copy(alpha = (edgeScrimAlpha * 1.15f).coerceIn(0.03f, 0.24f)),
+                            0.22f to Color.Transparent,
+                            0.78f to Color.Transparent,
+                            1.0f to Color(0xFF050508).copy(alpha = (edgeScrimAlpha * 1.25f).coerceIn(0.04f, 0.28f))
+                        )
                     )
-                )
-        )
+            )
+        } else {
+            // Idle / no decoded bitmap fallback: 1/5-scale Offscreen buffer (25x fewer fragment fills)
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .requiredSize(width = lowW, height = lowH)
+                    .graphicsLayer {
+                        compositingStrategy = CompositingStrategy.Offscreen
+                        scaleX = fillScaleX
+                        scaleY = fillScaleY
+                        transformOrigin = TransformOrigin(0f, 0f)
+                    }
+                    .drawBehind {
+                        val w = size.width
+                        val h = size.height
+                        if (w <= 0f || h <= 0f) return@drawBehind
+                        val motion = computeAppleLiquidMotionFrame(tState.value)
+                        drawRect(liquid[0].value)
+                        val baseRadius = max(w, h) * 0.46f
+                        fun px(nx: Float) = w * (0.5f + nx * 0.36f)
+                        fun py(ny: Float) = h * (0.5f + ny * 0.36f)
+                        drawSoftCloud(Offset(px(motion.x3), py(motion.y3)), baseRadius * 1.12f, liquid[3].value, 0.78f, 1.18f, 0.86f)
+                        drawSoftCloud(Offset(px(motion.x1), py(motion.y1)), baseRadius * 0.96f, liquid[1].value, 0.86f, 1.22f, 0.86f)
+                        drawSoftCloud(Offset(px(motion.x2), py(motion.y2)), baseRadius * 0.90f, liquid[2].value, 0.82f, 0.88f, 1.18f)
+                        drawSoftCloud(Offset(px(motion.x4), py(motion.y4)), baseRadius * 0.70f, liquid[4].value, 0.56f, 0.86f, 1.14f)
+                    }
+            )
+        }
     }
 }
 
@@ -1964,15 +2005,9 @@ internal fun computeBlurBackdropScrimStops(
             )
         }
         BackdropTextZoneMode.PLAYER_COVER_TEXT_ZONES -> {
-            val topAlpha = (0.10f + scrimAlpha * 0.28f).coerceIn(0.08f, 0.34f)
-            val bottomMid = (0.14f + scrimAlpha * 0.38f).coerceIn(0.12f, 0.44f)
-            val bottomEnd = (0.20f + scrimAlpha * 0.48f).coerceIn(0.18f, 0.56f)
             arrayOf(
-                0.00f to scrimColor.copy(alpha = topAlpha),
-                0.16f to Color.Transparent,
-                0.55f to Color.Transparent,
-                0.72f to scrimColor.copy(alpha = bottomMid),
-                1.00f to scrimColor.copy(alpha = bottomEnd)
+                0.00f to Color.Transparent,
+                1.00f to Color.Transparent
             )
         }
         BackdropTextZoneMode.PLAYER_LYRICS_FULL -> {
@@ -2081,19 +2116,21 @@ internal fun BlurredCoverBackdrop(
                     }
             )
 
-            // Text-zone-only protective scrim leaving artwork & dashboard background bright and vivid
-            val scrimColorStops = remember(textZoneMode, scrimAlpha, preferLightBackdrop) {
-                computeBlurBackdropScrimStops(
-                    textZoneMode = textZoneMode,
-                    scrimAlpha = scrimAlpha,
-                    preferLightBackdrop = preferLightBackdrop
+            if (textZoneMode != BackdropTextZoneMode.PLAYER_COVER_TEXT_ZONES) {
+                // Text-zone-only protective scrim (skipped completely on player cover screen)
+                val scrimColorStops = remember(textZoneMode, scrimAlpha, preferLightBackdrop) {
+                    computeBlurBackdropScrimStops(
+                        textZoneMode = textZoneMode,
+                        scrimAlpha = scrimAlpha,
+                        preferLightBackdrop = preferLightBackdrop
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Brush.verticalGradient(colorStops = scrimColorStops))
                 )
             }
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Brush.verticalGradient(colorStops = scrimColorStops))
-            )
         } else {
             // Seamless ambient cloud fallback when idle/without decoded cover
             Canvas(modifier = Modifier.fillMaxSize()) {
@@ -2332,122 +2369,224 @@ internal fun buildTonalOklabGradientStops(
     )
 }
 
+@Immutable
+private data class PreparedTonalTexturesState(
+    val baseGradient: ImageBitmap,
+    val cloudUpper: ImageBitmap,
+    val cloudCenter: ImageBitmap,
+    val cloudLower: ImageBitmap
+)
+
+private fun applyOneTimeIgnDither(bmp: Bitmap, amplitude: Float = 0.75f) {
+    val w = bmp.width
+    val h = bmp.height
+    if (w <= 0 || h <= 0) return
+    val pixels = IntArray(w * h)
+    bmp.getPixels(pixels, 0, w, 0, 0, w, h)
+    var idx = 0
+    for (y in 0 until h) {
+        val yf = y.toFloat() * 0.00583715f
+        for (x in 0 until w) {
+            val px = pixels[idx]
+            val a = (px ushr 24) and 0xFF
+            if (a > 0) {
+                val dot = x.toFloat() * 0.06711056f + yf
+                val inner = dot - kotlin.math.floor(dot.toDouble()).toFloat()
+                val raw = 52.9829189f * inner
+                val ign = raw - kotlin.math.floor(raw.toDouble()).toFloat()
+                val delta = ((ign - 0.5f) * 2f * amplitude).roundToInt()
+                if (delta != 0) {
+                    val r = (((px ushr 16) and 0xFF) + delta).coerceIn(0, 255)
+                    val g = (((px ushr 8) and 0xFF) + delta).coerceIn(0, 255)
+                    val b = ((px and 0xFF) + delta).coerceIn(0, 255)
+                    pixels[idx] = (a shl 24) or (r shl 16) or (g shl 8) or b
+                }
+            }
+            idx++
+        }
+    }
+    bmp.setPixels(pixels, 0, w, 0, 0, w, h)
+}
+
+private fun renderDitheredTonalGradientBitmap(stops: List<Color>, width: Int = 256, height: Int = 384): Bitmap {
+    val safeStops = if (stops.size >= 9) stops else List(9) { idx -> stops.getOrElse(idx) { Color(0xFF060709) } }
+    val positions = floatArrayOf(0.00f, 0.13f, 0.28f, 0.42f, 0.56f, 0.70f, 0.82f, 0.92f, 1.00f)
+    val colors = IntArray(9) { idx -> safeStops[idx].toArgb() }
+    val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+    val canvas = android.graphics.Canvas(bmp)
+    val paint = android.graphics.Paint(
+        android.graphics.Paint.ANTI_ALIAS_FLAG or
+            android.graphics.Paint.FILTER_BITMAP_FLAG or
+            android.graphics.Paint.DITHER_FLAG
+    ).apply {
+        isDither = true
+        shader = android.graphics.LinearGradient(
+            0f,
+            0f,
+            width.toFloat(),
+            height.toFloat(),
+            colors,
+            positions,
+            android.graphics.Shader.TileMode.CLAMP
+        )
+    }
+    canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), paint)
+    applyOneTimeIgnDither(bmp, amplitude = 0.85f)
+    return bmp
+}
+
+private fun renderDitheredSoftCloudBitmap(color: Color, size: Int = 192): Bitmap {
+    val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+    val canvas = android.graphics.Canvas(bmp)
+    val half = size * 0.5f
+    val cFull = color.copy(alpha = 1.0f).toArgb()
+    val cMid = color.copy(alpha = 0.40f).toArgb()
+    val cZero = color.copy(alpha = 0.0f).toArgb()
+    val paint = android.graphics.Paint(
+        android.graphics.Paint.ANTI_ALIAS_FLAG or
+            android.graphics.Paint.FILTER_BITMAP_FLAG or
+            android.graphics.Paint.DITHER_FLAG
+    ).apply {
+        isDither = true
+        shader = android.graphics.RadialGradient(
+            half,
+            half,
+            half,
+            intArrayOf(cFull, cMid, cZero),
+            floatArrayOf(0.00f, 0.52f, 1.00f),
+            android.graphics.Shader.TileMode.CLAMP
+        )
+    }
+    canvas.drawCircle(half, half, half, paint)
+    applyOneTimeIgnDither(bmp, amplitude = 0.65f)
+    return bmp
+}
+
+private fun buildTonalCachedTextures(stops: List<Color>): PreparedTonalTexturesState {
+    val safeStops = if (stops.size >= 9) stops else List(9) { idx -> stops.getOrElse(idx) { Color(0xFF060709) } }
+    return PreparedTonalTexturesState(
+        baseGradient = renderDitheredTonalGradientBitmap(safeStops).asImageBitmap(),
+        cloudUpper = renderDitheredSoftCloudBitmap(safeStops[2]).asImageBitmap(),
+        cloudCenter = renderDitheredSoftCloudBitmap(safeStops[4]).asImageBitmap(),
+        cloudLower = renderDitheredSoftCloudBitmap(safeStops[6]).asImageBitmap()
+    )
+}
+
 @Composable
 private fun TonalAtmosphericBackdrop(
     palette: LivingPaletteState,
     modifier: Modifier = Modifier
 ) {
-    val ditherBrush = remember {
-        runCatching {
-            val tile = buildTpdfMicroNoiseBitmap(128)
-            ShaderBrush(BitmapShader(tile, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT))
-        }.getOrNull()
+    val targetStops = palette.targetTonalStops
+    val cachedTextures by produceState<PreparedTonalTexturesState?>(
+        initialValue = null,
+        key1 = targetStops
+    ) {
+        value = if (targetStops.isEmpty()) {
+            null
+        } else {
+            withContext(Dispatchers.Default) {
+                runCatching { buildTonalCachedTextures(targetStops) }.getOrNull()
+            }
+        }
     }
 
-    Canvas(modifier = modifier.fillMaxSize()) {
-        drawRect(Color(0xFF060709))
-        val w = size.width
-        val h = size.height
-        if (w <= 0f || h <= 0f) return@Canvas
+    val tState = palette.bgTimeSecondsState
+    val isTrackActive = palette.isTrackActive
+    val vibrancyFloat = palette.vibrancyFloat
 
-        // 14-second calm harmonic breathing cycle (frozen automatically when motion is disabled)
-        val t = palette.bgTimeSecondsState.value
-        val omega = (2f * PI.toFloat()) / 14f
-        val phase = t * omega
-        val gridColors = palette.gridColorStates.map { it.value }
-        val extColors = palette.extendedColorStates.map { it.value }
-        val cloudColors = palette.cloudColorStates.map { it.value }
-        val scalars = ContrastGuard.computeVibrancyScalars(palette.vibrancyFloat)
-        val intensity = (if (palette.isTrackActive) 1.0f else 0.82f) * scalars.tonalMixMultiplier
+    // Architecture 1-to-1 with BlurredCoverBackdrop: 4 cached dithered ImageBitmaps animated solely via GPU graphicsLayer (90 FPS)
+    BoxWithConstraints(
+        modifier = modifier
+            .fillMaxSize()
+            .background(targetStops.firstOrNull() ?: Color(0xFF060709))
+            .clipToBounds()
+    ) {
+        val textures = cachedTextures
+        if (textures != null) {
+            val parentW = constraints.maxWidth.toFloat().coerceAtLeast(1f)
+            val parentH = constraints.maxHeight.toFloat().coerceAtLeast(1f)
+            val maxDimDp = maxDp(maxWidth, maxHeight)
+            val scalars = ContrastGuard.computeVibrancyScalars(vibrancyFloat)
+            val intensity = (if (isTrackActive) 1.0f else 0.82f) * scalars.tonalMixMultiplier
+            val omega = (2f * PI.toFloat()) / 14f
 
-        val zones = selectTonalFourZoneColors(
-            gridColors = gridColors,
-            extendedColors = extColors,
-            cloudColors = cloudColors,
-            isTrackActive = palette.isTrackActive
-        )
-
-        val oklabStops = buildTonalOklabGradientStops(
-            topDominant = zones.upperTone,
-            opposingAccent = zones.lowerSecondary,
-            luminousEdge = zones.centerAccent,
-            vibrancyFloat = palette.vibrancyFloat,
-            deepBase = zones.deepBase,
-            centerAccent = zones.centerAccent
-        )
-
-        val startOffset = Offset(
-            x = w * (0.12f + 0.14f * sin(phase)),
-            y = h * (0.04f + 0.09f * cos(phase * 0.8f))
-        )
-        val endOffset = Offset(
-            x = w * (0.88f - 0.14f * cos(phase * 0.9f)),
-            y = h * (0.96f - 0.08f * sin(phase))
-        )
-
-        drawRect(
-            brush = Brush.linearGradient(
-                colorStops = arrayOf(
-                    0.00f to oklabStops[0],
-                    0.13f to oklabStops[1],
-                    0.28f to oklabStops[2],
-                    0.42f to oklabStops[3],
-                    0.56f to oklabStops[4],
-                    0.70f to oklabStops[5],
-                    0.82f to oklabStops[6],
-                    0.92f to oklabStops[7],
-                    1.00f to oklabStops[8]
-                ),
-                start = startOffset,
-                end = endOffset
+            // Layer 1: Cached 9-stop dithered Oklab gradient breathing cleanly inside GPU graphicsLayer
+            Image(
+                bitmap = textures.baseGradient,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                filterQuality = FilterQuality.High,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        val phase = tState.value * omega
+                        scaleX = 1.26f + 0.04f * sin(phase)
+                        scaleY = 1.26f + 0.04f * cos(phase * 0.8f)
+                        translationX = parentW * 0.07f * sin(phase)
+                        translationY = parentH * 0.05f * cos(phase * 0.8f)
+                    }
             )
-        )
 
-        // Cloud 1: Upper zone atmospheric glow with slow horizontal drift & breath
-        val breathUpper = 0.78f + 0.22f * ((sin(phase * 0.95f) + 1f) * 0.5f)
-        drawSoftCloud(
-            center = Offset(
-                w * (0.32f + 0.20f * sin(phase * 0.85f)),
-                h * (0.20f + 0.08f * cos(phase * 0.75f))
-            ),
-            radius = max(w, h) * 0.74f,
-            color = oklabStops[2],
-            alpha = (0.36f * intensity * breathUpper).coerceIn(0.14f, 0.52f),
-            scaleX = 1.32f,
-            scaleY = 0.90f
-        )
+            // Cloud 1: Upper zone atmospheric glow
+            Image(
+                bitmap = textures.cloudUpper,
+                contentDescription = null,
+                contentScale = ContentScale.FillBounds,
+                filterQuality = FilterQuality.High,
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .requiredSize(maxDimDp * 1.48f)
+                    .graphicsLayer {
+                        val phase = tState.value * omega
+                        val breath = 0.78f + 0.22f * ((sin(phase * 0.95f) + 1f) * 0.5f)
+                        alpha = (0.36f * intensity * breath).coerceIn(0.14f, 0.52f)
+                        scaleX = 1.32f
+                        scaleY = 0.90f
+                        translationX = parentW * ((0.32f + 0.20f * sin(phase * 0.85f)) - 0.5f)
+                        translationY = parentH * ((0.20f + 0.08f * cos(phase * 0.75f)) - 0.5f)
+                    }
+            )
 
-        // Cloud 2: Center focal accent cloud drifting along gentle mid-screen figure-eight
-        val breathCenter = 0.74f + 0.26f * ((cos(phase * 1.1f + 1.3f) + 1f) * 0.5f)
-        drawSoftCloud(
-            center = Offset(
-                w * (0.54f + 0.18f * cos(phase * 0.72f + 0.8f)),
-                h * (0.48f + 0.11f * sin(phase * 0.92f + 0.5f))
-            ),
-            radius = max(w, h) * 0.68f,
-            color = oklabStops[4],
-            alpha = (0.38f * intensity * breathCenter).coerceIn(0.15f, 0.54f),
-            scaleX = 1.14f,
-            scaleY = 1.18f
-        )
+            // Cloud 2: Center focal accent cloud
+            Image(
+                bitmap = textures.cloudCenter,
+                contentDescription = null,
+                contentScale = ContentScale.FillBounds,
+                filterQuality = FilterQuality.High,
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .requiredSize(maxDimDp * 1.36f)
+                    .graphicsLayer {
+                        val phase = tState.value * omega
+                        val breath = 0.74f + 0.26f * ((cos(phase * 1.1f + 1.3f) + 1f) * 0.5f)
+                        alpha = (0.38f * intensity * breath).coerceIn(0.15f, 0.54f)
+                        scaleX = 1.14f
+                        scaleY = 1.18f
+                        translationX = parentW * ((0.54f + 0.18f * cos(phase * 0.72f + 0.8f)) - 0.5f)
+                        translationY = parentH * ((0.48f + 0.11f * sin(phase * 0.92f + 0.5f)) - 0.5f)
+                    }
+            )
 
-        // Cloud 3: Lower secondary depth bloom breathing in counter-phase
-        val breathLower = 0.72f + 0.28f * ((sin(phase * 0.88f + 2.5f) + 1f) * 0.5f)
-        drawSoftCloud(
-            center = Offset(
-                w * (0.68f - 0.22f * cos(phase * 0.80f)),
-                h * (0.76f - 0.10f * sin(phase * 0.90f))
-            ),
-            radius = max(w, h) * 0.72f,
-            color = oklabStops[6],
-            alpha = (0.34f * intensity * breathLower).coerceIn(0.14f, 0.50f),
-            scaleX = 1.24f,
-            scaleY = 0.96f
-        )
-
-        // 1:1 native TPDF micro-dither eliminating smooth Oklab gradient banding on OLED
-        if (ditherBrush != null) {
-            drawRect(brush = ditherBrush, alpha = 0.012f)
+            // Cloud 3: Lower secondary depth bloom
+            Image(
+                bitmap = textures.cloudLower,
+                contentDescription = null,
+                contentScale = ContentScale.FillBounds,
+                filterQuality = FilterQuality.High,
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .requiredSize(maxDimDp * 1.44f)
+                    .graphicsLayer {
+                        val phase = tState.value * omega
+                        val breath = 0.72f + 0.28f * ((sin(phase * 0.88f + 2.5f) + 1f) * 0.5f)
+                        alpha = (0.34f * intensity * breath).coerceIn(0.14f, 0.50f)
+                        scaleX = 1.24f
+                        scaleY = 0.96f
+                        translationX = parentW * ((0.68f - 0.22f * cos(phase * 0.80f)) - 0.5f)
+                        translationY = parentH * ((0.76f - 0.10f * sin(phase * 0.90f)) - 0.5f)
+                    }
+            )
         }
     }
 }

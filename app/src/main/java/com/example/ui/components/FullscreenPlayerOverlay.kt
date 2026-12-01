@@ -1047,41 +1047,43 @@ private fun PlayerDynamicBackdrop(
                         )
                 )
             } else if (livingPalette.backgroundStyle == com.example.state.BackgroundStyle.BLUR) {
-                val playerTopScrim = (0.24f * scalars.scrimMultiplier).coerceIn(0.08f, 0.42f)
-                val adaptiveScrim = remember(
-                    livingPalette.isBrightCover,
-                    livingPalette.backdropMeanLuminance,
-                    livingPalette.backdropBrightFraction,
-                    livingPalette.backdropPeakLuminance,
-                    backgroundVibrancyFloat,
-                    playerTopScrim
-                ) {
-                    computeAdaptiveBackdropScrimAlpha(
-                        isBrightCover = livingPalette.isBrightCover,
-                        meanLuminance = livingPalette.backdropMeanLuminance,
-                        brightFraction = livingPalette.backdropBrightFraction,
-                        peakLuminance = livingPalette.backdropPeakLuminance,
-                        vibrancyFloat = backgroundVibrancyFloat,
-                        scrimFloorOverride = playerTopScrim,
-                        preferLightBackdrop = false
+                if (isLyricsMode) {
+                    val playerTopScrim = (0.24f * scalars.scrimMultiplier).coerceIn(0.08f, 0.42f)
+                    val adaptiveScrim = remember(
+                        livingPalette.isBrightCover,
+                        livingPalette.backdropMeanLuminance,
+                        livingPalette.backdropBrightFraction,
+                        livingPalette.backdropPeakLuminance,
+                        backgroundVibrancyFloat,
+                        playerTopScrim
+                    ) {
+                        computeAdaptiveBackdropScrimAlpha(
+                            isBrightCover = livingPalette.isBrightCover,
+                            meanLuminance = livingPalette.backdropMeanLuminance,
+                            brightFraction = livingPalette.backdropBrightFraction,
+                            peakLuminance = livingPalette.backdropPeakLuminance,
+                            vibrancyFloat = backgroundVibrancyFloat,
+                            scrimFloorOverride = playerTopScrim,
+                            preferLightBackdrop = false
+                        )
+                    }
+                    val stops = remember(adaptiveScrim) {
+                        computeBlurBackdropScrimStops(
+                            textZoneMode = BackdropTextZoneMode.PLAYER_LYRICS_FULL,
+                            scrimAlpha = adaptiveScrim,
+                            preferLightBackdrop = false
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Brush.verticalGradient(colorStops = stops))
                     )
                 }
-                val stops = remember(isLyricsMode, adaptiveScrim) {
-                    computeBlurBackdropScrimStops(
-                        textZoneMode = if (isLyricsMode) {
-                            BackdropTextZoneMode.PLAYER_LYRICS_FULL
-                        } else {
-                            BackdropTextZoneMode.PLAYER_COVER_TEXT_ZONES
-                        },
-                        scrimAlpha = adaptiveScrim,
-                        preferLightBackdrop = false
-                    )
-                }
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(Brush.verticalGradient(colorStops = stops))
-                )
+            } else if (livingPalette.backgroundStyle == com.example.state.BackgroundStyle.PURE_BLACK ||
+                (livingPalette.backgroundStyle == com.example.state.BackgroundStyle.MESH_SILK && !isLyricsMode)
+            ) {
+                // Mesh Silk (cover screen) & Pure Black draw clean single-pass root backdrop with zero dark vignette/veil
             } else {
                 // Adaptive veil over the single root LivingAuroraBackdrop (zero duplicate shader render!)
                 val veilAlpha = (0.18f * scalars.scrimMultiplier).coerceIn(0.05f, 0.34f)

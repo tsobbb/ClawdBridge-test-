@@ -130,7 +130,7 @@ enum class LyricsColorMode(val id: String, val label: String) {
     WHITE("white", "Белый (классика)"),
     AUTO_CONTRAST("auto", "Авто (чёрный / белый)"),
     COVER_ACCENT("cover_accent", "Акцент обложки"),
-    COVER_GRADIENT("cover_gradient", "Градиент из обложки"),
+    COVER_GRADIENT("cover_gradient", "Градиент из фона"),
     CUSTOM("custom", "Свой градиент / цвет");
 
     companion object {

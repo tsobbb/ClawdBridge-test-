@@ -1945,15 +1945,13 @@ class ExampleUnitTest {
         assertEquals(0f, dashboardStops[2].second.alpha, 1e-4f)
         assertTrue("Dashboard edges stay gentle (<= 0.30)", dashboardStops[0].second.alpha <= 0.30f && dashboardStops[3].second.alpha <= 0.30f)
 
-        // Cover mode in Player leaves artwork center (0.16..0.55) 100% transparent and protects bottom controls/title
+        // Cover mode in Player has ZERO darkening scrim anywhere on the screen
         val coverStops = com.example.ui.theme.computeBlurBackdropScrimStops(
             textZoneMode = com.example.ui.theme.BackdropTextZoneMode.PLAYER_COVER_TEXT_ZONES,
             scrimAlpha = brightScrim,
             preferLightBackdrop = false
         )
-        assertEquals(0f, coverStops[1].second.alpha, 1e-4f)
-        assertEquals(0f, coverStops[2].second.alpha, 1e-4f)
-        assertTrue("Bottom cover title/controls zone gets contrast scrim", coverStops.last().second.alpha >= 0.35f)
+        assertTrue("Cover mode must apply zero darkening scrim", coverStops.all { it.second.alpha == 0f })
 
         // Lyrics mode protects center ONLY when white text needs contrast (preferLightBackdrop == false)
         val lyricsLightStops = com.example.ui.theme.computeBlurBackdropScrimStops(
@@ -2485,5 +2483,107 @@ class ExampleUnitTest {
             centerAccent = androidx.compose.ui.graphics.Color(0xFFB4B4B4)
         )
         assertEquals(9, monoNineStops.size)
+    }
+
+    @Test
+    fun `verify COVER_GRADIENT text colors follow currently active background gradient and mode`() {
+        val applePalette = listOf(
+            androidx.compose.ui.graphics.Color(0xFF060810),
+            androidx.compose.ui.graphics.Color(0xFFEC4899),
+            androidx.compose.ui.graphics.Color(0xFF38BDF8),
+            androidx.compose.ui.graphics.Color(0xFF1E1B4B),
+            androidx.compose.ui.graphics.Color(0xFFFDE047),
+            androidx.compose.ui.graphics.Color(0xFF28183A)
+        )
+        val meshPalette = listOf(
+            androidx.compose.ui.graphics.Color(0xFF07120E),
+            androidx.compose.ui.graphics.Color(0xFF10B981),
+            androidx.compose.ui.graphics.Color(0xFF22D3EE),
+            androidx.compose.ui.graphics.Color(0xFF0B1F1B),
+            androidx.compose.ui.graphics.Color(0xFFA7F3D0),
+            androidx.compose.ui.graphics.Color(0xFF0D4C3E)
+        )
+        val gridPalette = listOf(
+            androidx.compose.ui.graphics.Color(0xFF060A08),
+            androidx.compose.ui.graphics.Color(0xFF10B981),
+            androidx.compose.ui.graphics.Color(0xFF064E3B),
+            androidx.compose.ui.graphics.Color(0xFF059669),
+            androidx.compose.ui.graphics.Color(0xFF34D399),
+            androidx.compose.ui.graphics.Color(0xFF047857),
+            androidx.compose.ui.graphics.Color(0xFF06281E),
+            androidx.compose.ui.graphics.Color(0xFF22D3EE),
+            androidx.compose.ui.graphics.Color(0xFF060A08)
+        )
+        val tonalStops = listOf(
+            androidx.compose.ui.graphics.Color(0xFF08050A),
+            androidx.compose.ui.graphics.Color(0xFF2E1065),
+            androidx.compose.ui.graphics.Color(0xFF9333EA),
+            androidx.compose.ui.graphics.Color(0xFFC026D3),
+            androidx.compose.ui.graphics.Color(0xFFF43F5E),
+            androidx.compose.ui.graphics.Color(0xFFFB7185),
+            androidx.compose.ui.graphics.Color(0xFFF97316),
+            androidx.compose.ui.graphics.Color(0xFF431407),
+            androidx.compose.ui.graphics.Color(0xFF08050A)
+        )
+
+        fun resolveFor(
+            mode: com.example.state.PlayerBackgroundMode,
+            style: com.example.state.BackgroundStyle
+        ) = com.example.ui.components.resolveLyricsPalette(
+            styleConfig = com.example.state.PlayerStyleConfig(
+                backgroundMode = mode,
+                lyricsColorMode = com.example.state.LyricsColorMode.COVER_GRADIENT
+            ),
+            hasMedia = true,
+            accentColorHex = "#EF4444",
+            accentColorsHex = listOf("#EF4444", "#3B82F6", "#F59E0B"),
+            extendedColorsHex = listOf("#EF4444", "#3B82F6", "#F59E0B"),
+            playerAccent = androidx.compose.ui.graphics.Color(0xFFEF4444),
+            dot1 = androidx.compose.ui.graphics.Color(0xFFEF4444),
+            dot2 = androidx.compose.ui.graphics.Color(0xFF3B82F6),
+            dot3 = androidx.compose.ui.graphics.Color(0xFFF59E0B),
+            backgroundStyle = style,
+            backdropMeanLuminance = 0.20f,
+            backdropBrightFraction = 0.12f,
+            backdropPeakLuminance = 0.42f,
+            appleLiquidPalette = applePalette,
+            meshSilkPalette = meshPalette,
+            gridNinePalette = gridPalette,
+            tonalStops = tonalStops
+        )
+
+        val appleGrad = resolveFor(
+            com.example.state.PlayerBackgroundMode.GRADIENT,
+            com.example.state.BackgroundStyle.APPLE_MUSIC
+        )
+        val meshGrad = resolveFor(
+            com.example.state.PlayerBackgroundMode.GRADIENT,
+            com.example.state.BackgroundStyle.MESH_SILK
+        )
+        val tonalGrad = resolveFor(
+            com.example.state.PlayerBackgroundMode.GRADIENT,
+            com.example.state.BackgroundStyle.TONAL
+        )
+        val blurGrad = resolveFor(
+            com.example.state.PlayerBackgroundMode.BLUR,
+            com.example.state.BackgroundStyle.APPLE_MUSIC
+        )
+        val pureBlackGrad = resolveFor(
+            com.example.state.PlayerBackgroundMode.GRADIENT,
+            com.example.state.BackgroundStyle.PURE_BLACK
+        )
+
+        assertTrue(appleGrad.isGradient && appleGrad.colors.size == 3)
+        assertTrue(meshGrad.isGradient && meshGrad.colors.size == 3)
+        assertTrue(tonalGrad.isGradient && tonalGrad.colors.size == 3)
+        assertTrue(blurGrad.isGradient && blurGrad.colors.size == 3)
+        assertTrue(pureBlackGrad.isGradient && pureBlackGrad.colors.size == 3)
+
+        assertTrue("Apple Music & Mesh Silk text gradients must differ", appleGrad.colors != meshGrad.colors)
+        assertTrue("Apple Music & Tonal text gradients must differ", appleGrad.colors != tonalGrad.colors)
+        assertTrue("Mesh Silk & Tonal text gradients must differ", meshGrad.colors != tonalGrad.colors)
+        assertTrue("Apple Music & Blur text gradients must differ", appleGrad.colors != blurGrad.colors)
+        assertTrue("Pure Black & Apple Music text gradients must differ", pureBlackGrad.colors != appleGrad.colors)
+        assertEquals(androidx.compose.ui.graphics.Color.White, pureBlackGrad.colors.first())
     }
 }
