@@ -12,7 +12,7 @@
 ### Проверка целостности (SHA-256)
 Сверьте контрольную сумму скачанного `ClawdBridge-v2.3.0-test.1-release.apk` с файлом `ClawdBridge-v2.3.0-test.1-release.apk.sha256`:
 ```text
-ffe150d14c743b4152d56774c90f3c92e3bdbe609224f1d03288d4fec6647b0c
+fd412f5c1f638c7d3f9a4ef9b5a1a6ecb499a75bbf21a569d3c7b80ca5bdfe8f
 ```
 
 > При переходе со сборки с другим `applicationId` или подписью сначала удалите предыдущую версию приложения.
