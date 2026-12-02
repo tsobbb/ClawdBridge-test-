@@ -274,6 +274,10 @@ class ExampleUnitTest {
             com.clawdbridge.app.updater.BridgeAppUpdater.RELEASES_LATEST_API_URL
         )
         assertEquals(
+            "https://api.github.com/repos/tsobbb/ClawdBridge-test-/releases?per_page=5",
+            com.clawdbridge.app.updater.BridgeAppUpdater.RELEASES_LIST_API_URL
+        )
+        assertEquals(
             "https://raw.githubusercontent.com/tsobbb/ClawdBridge-test-/main/version.json",
             com.clawdbridge.app.updater.BridgeAppUpdater.VERSION_JSON_RAW_URL
         )
@@ -424,7 +428,7 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun `verify BridgeAppUpdater computes Git Blob SHA-1 and detects changed main APK size or sha`() {
+    fun `verify BridgeAppUpdater selects best non-draft GitHub Release with APK and prerelease SemVer`() {
         val tmp = java.io.File.createTempFile("git_blob_test", ".bin")
         try {
             tmp.writeText("hello world\n", Charsets.UTF_8)
@@ -433,66 +437,109 @@ class ExampleUnitTest {
             tmp.delete()
         }
 
-        // Same versionCode, different APK size -> detected as new build
-        val changedSizeEval = com.clawdbridge.app.updater.BridgeAppUpdater.evaluateMainBranchUpdate(
-            remoteCode = 2,
-            remoteName = "2.2.0",
-            remoteSize = 18_000_000L,
-            remoteSha = "aaaa1111",
-            currentVersionCode = 2,
-            currentVersionName = "2.2.0",
-            localSize = 17_200_000L,
-            localGitSha = "bbbb2222",
-            lastInstalledSha = null,
-            lastInstalledVersionCode = -1
+        val candidates = listOf(
+            com.clawdbridge.app.updater.BridgeAppUpdater.ReleaseCandidateEntry(
+                tagName = "v2.3.0-test.3",
+                draft = true,
+                prerelease = true,
+                publishedAt = "2026-12-02T14:00:00Z",
+                assets = listOf(
+                    com.clawdbridge.app.updater.BridgeAppUpdater.ReleaseAssetEntry(
+                        name = "ClawdBridge-v2.3.0-test.3-release.apk",
+                        downloadUrl = "https://github.com/tsobbb/ClawdBridge-test-/releases/download/v2.3.0-test.3/ClawdBridge-v2.3.0-test.3-release.apk",
+                        sizeBytes = 5_200_000L
+                    )
+                )
+            ),
+            com.clawdbridge.app.updater.BridgeAppUpdater.ReleaseCandidateEntry(
+                tagName = "v2.3.0-test.4",
+                draft = false,
+                prerelease = true,
+                publishedAt = "2026-12-02T13:50:00Z",
+                assets = listOf(
+                    com.clawdbridge.app.updater.BridgeAppUpdater.ReleaseAssetEntry(
+                        name = "notes.txt",
+                        downloadUrl = "https://example.com/notes.txt",
+                        sizeBytes = 100L
+                    )
+                )
+            ),
+            com.clawdbridge.app.updater.BridgeAppUpdater.ReleaseCandidateEntry(
+                tagName = "v2.3.0-test.1",
+                draft = false,
+                prerelease = true,
+                publishedAt = "2026-12-01T12:00:00Z",
+                assets = listOf(
+                    com.clawdbridge.app.updater.BridgeAppUpdater.ReleaseAssetEntry(
+                        name = "ClawdBridge-v2.3.0-test.1-release.apk",
+                        downloadUrl = "https://github.com/tsobbb/ClawdBridge-test-/releases/download/v2.3.0-test.1/ClawdBridge-v2.3.0-test.1-release.apk",
+                        sizeBytes = 5_100_000L
+                    ),
+                    com.clawdbridge.app.updater.BridgeAppUpdater.ReleaseAssetEntry(
+                        name = "ClawdBridge-v2.3.0-test.1-release.apk.sha256",
+                        downloadUrl = "https://github.com/tsobbb/ClawdBridge-test-/releases/download/v2.3.0-test.1/ClawdBridge-v2.3.0-test.1-release.apk.sha256",
+                        sizeBytes = 90L
+                    )
+                )
+            ),
+            com.clawdbridge.app.updater.BridgeAppUpdater.ReleaseCandidateEntry(
+                tagName = "v2.3.0-test.2",
+                draft = false,
+                prerelease = true,
+                publishedAt = "2026-12-02T12:00:00Z",
+                assets = listOf(
+                    com.clawdbridge.app.updater.BridgeAppUpdater.ReleaseAssetEntry(
+                        name = "ClawdBridge-v2.3.0-test.2-release.apk",
+                        downloadUrl = "https://github.com/tsobbb/ClawdBridge-test-/releases/download/v2.3.0-test.2/ClawdBridge-v2.3.0-test.2-release.apk",
+                        sizeBytes = 5_150_000L
+                    ),
+                    com.clawdbridge.app.updater.BridgeAppUpdater.ReleaseAssetEntry(
+                        name = "ClawdBridge-v2.3.0-test.2-release.apk.sha256",
+                        downloadUrl = "https://github.com/tsobbb/ClawdBridge-test-/releases/download/v2.3.0-test.2/ClawdBridge-v2.3.0-test.2-release.apk.sha256",
+                        sizeBytes = 90L
+                    )
+                )
+            )
         )
-        assertTrue(changedSizeEval.isUpdateAvailable)
-        assertTrue(changedSizeEval.matchedByArtifactDiff)
+        val best = com.clawdbridge.app.updater.BridgeAppUpdater.selectBestReleaseEntry(candidates)
+        assertEquals("v2.3.0-test.2", best?.tagName)
+        val apkAsset = com.clawdbridge.app.updater.BridgeAppUpdater.selectApkAssetEntry(best!!.assets)
+        val shaAsset = com.clawdbridge.app.updater.BridgeAppUpdater.selectSha256AssetEntry(best.assets, apkAsset!!.name)
+        assertEquals("ClawdBridge-v2.3.0-test.2-release.apk", apkAsset.name)
+        assertEquals("ClawdBridge-v2.3.0-test.2-release.apk.sha256", shaAsset?.name)
 
-        // Same versionCode, matching size AND sha -> up to date
-        val sameEval = com.clawdbridge.app.updater.BridgeAppUpdater.evaluateMainBranchUpdate(
-            remoteCode = 2,
-            remoteName = "2.2.0",
-            remoteSize = 17_200_000L,
-            remoteSha = "bbbb2222",
-            currentVersionCode = 2,
-            currentVersionName = "2.2.0",
-            localSize = 17_200_000L,
-            localGitSha = "bbbb2222",
-            lastInstalledSha = null,
-            lastInstalledVersionCode = -1
+        // Evaluate SemVer prerelease upgrade without versionCode
+        val newerEval = com.clawdbridge.app.updater.BridgeAppUpdater.evaluateReleaseUpdate(
+            remoteTagName = "v2.3.0-test.2",
+            remoteVersionCode = null,
+            expectedSha256 = "a".repeat(64),
+            currentVersionCode = 12,
+            currentVersionName = "2.3.0-test.1",
+            localSha256 = "b".repeat(64)
         )
-        assertFalse(sameEval.isUpdateAvailable)
+        assertTrue(newerEval.isUpdateAvailable)
 
-        // Same versionCode, just installed via updater (saved SHA matches) -> up to date
-        val installedPrefEval = com.clawdbridge.app.updater.BridgeAppUpdater.evaluateMainBranchUpdate(
-            remoteCode = 2,
-            remoteName = "2.2.0",
-            remoteSize = 18_000_000L,
-            remoteSha = "aaaa1111",
-            currentVersionCode = 2,
-            currentVersionName = "2.2.0",
-            localSize = 17_200_000L,
-            localGitSha = "bbbb2222",
-            lastInstalledSha = "aaaa1111",
-            lastInstalledVersionCode = 2
+        // Same versionCode must NOT prompt update even if SHA differs slightly
+        val sameCodeEval = com.clawdbridge.app.updater.BridgeAppUpdater.evaluateReleaseUpdate(
+            remoteTagName = "v2.3.0-test.1",
+            remoteVersionCode = 12,
+            expectedSha256 = "a".repeat(64),
+            currentVersionCode = 12,
+            currentVersionName = "2.3.0-test.1",
+            localSha256 = "b".repeat(64)
         )
-        assertFalse(installedPrefEval.isUpdateAvailable)
+        assertFalse(sameCodeEval.isUpdateAvailable)
 
-        // Remote older versionCode -> never downgrade
-        val downgradeEval = com.clawdbridge.app.updater.BridgeAppUpdater.evaluateMainBranchUpdate(
-            remoteCode = 1,
-            remoteName = "2.1.0",
-            remoteSize = 16_000_000L,
-            remoteSha = "cccc3333",
-            currentVersionCode = 2,
-            currentVersionName = "2.2.0",
-            localSize = 17_200_000L,
-            localGitSha = "bbbb2222",
-            lastInstalledSha = null,
-            lastInstalledVersionCode = -1
+        // Exact matching SHA-256 must NOT prompt update
+        val exactShaEval = com.clawdbridge.app.updater.BridgeAppUpdater.evaluateReleaseUpdate(
+            remoteTagName = "v2.3.0-test.2",
+            remoteVersionCode = 13,
+            expectedSha256 = "c".repeat(64),
+            currentVersionCode = 12,
+            currentVersionName = "2.3.0-test.1",
+            localSha256 = "c".repeat(64)
         )
-        assertFalse(downgradeEval.isUpdateAvailable)
+        assertFalse(exactShaEval.isUpdateAvailable)
     }
 
     @Test

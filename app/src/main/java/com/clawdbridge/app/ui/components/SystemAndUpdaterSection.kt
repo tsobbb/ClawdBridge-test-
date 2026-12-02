@@ -771,8 +771,13 @@ private fun BridgeUpdaterBlock(
                             }
                             if (release.commitShaShort.isNotBlank()) {
                                 val dateStr = BridgeAppUpdater.formatCommitDateLabel(release.commitDateIso)
+                                val tagOrSha = if (release.commitShaShort.startsWith("v", ignoreCase = true)) {
+                                    release.commitShaShort
+                                } else {
+                                    "#${release.commitShaShort}"
+                                }
                                 val commitSummary = listOfNotNull(
-                                    "#${release.commitShaShort}",
+                                    tagOrSha,
                                     dateStr.takeIf { it.isNotBlank() },
                                     release.commitAuthor.takeIf { it.isNotBlank() }
                                 ).joinToString(" • ")
@@ -1120,13 +1125,16 @@ private fun BridgeUpdateDetailsSheet(
                                     modifier = Modifier.size(16.dp)
                                 )
                                 val dateStr = BridgeAppUpdater.formatCommitDateLabel(release.commitDateIso)
+                                val tagOrSha = release.commitShaShort.takeIf { it.isNotBlank() }?.let { raw ->
+                                    if (raw.startsWith("v", ignoreCase = true)) raw else "#$raw"
+                                }
                                 val metaLine = listOfNotNull(
-                                    release.commitShaShort.takeIf { it.isNotBlank() }?.let { "#$it" },
+                                    tagOrSha,
                                     dateStr.takeIf { it.isNotBlank() },
                                     release.commitAuthor.takeIf { it.isNotBlank() }
                                 ).joinToString(" • ")
                                 Text(
-                                    text = metaLine.ifBlank { "Коммит GitHub" },
+                                    text = metaLine.ifBlank { "GitHub Releases" },
                                     style = MaterialTheme.typography.labelSmall.withTabularNumbers().copy(
                                         fontFamily = JetBrainsMonoFontFamily,
                                         color = TextMuted

@@ -406,7 +406,7 @@ object ArtworkCatalogResolver {
                 url = "https://musicbrainz.org/ws/2/recording/?query=$encoded&fmt=json&limit=2",
                 useCatalogClient = true,
                 headers = mapOf(
-                    "User-Agent" to "ClawdBridge/3.0 (https://github.com/tsobbb/Clawd-plugin)",
+                    "User-Agent" to "ClawdBridge/3.0 (https://github.com/tsobbb/ClawdBridge-test-)",
                     "Accept" to "application/json"
                 ),
                 maxRetries = 1

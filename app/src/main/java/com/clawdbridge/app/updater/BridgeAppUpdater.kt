@@ -89,9 +89,9 @@ sealed class BridgeUpdateState {
 }
 
 /**
- * Hybrid In-App APK Updater for https://github.com/tsobbb/ClawdBridge-test-.
- * 1) Checks /releases/latest for .apk and optional .sha256 assets.
- * 2) Falls back to main branch: raw/main/version.json -> cdn.jsdelivr.net/.../version.json -> raw/main/app/build.gradle.kts.
+ * In-App APK Updater for https://github.com/tsobbb/ClawdBridge-test-.
+ * 1) Checks GitHub Releases (/releases/latest and /releases?per_page=5 for prereleases) for .apk and .sha256 assets.
+ * 2) Compares SemVer tags (e.g. v2.3.0-test.2 > v2.3.0-test.1) and versionCode metadata.
  * 3) Supports HTTP ETag (If-None-Match -> 304 Not Modified) for 10-minute background polling.
  * 4) Verifies SHA-256 of downloaded APK before opening Android package installer.
  */
@@ -102,6 +102,7 @@ object BridgeAppUpdater {
     const val REPO_NAME = "ClawdBridge-test-"
     const val REPO_URL = "https://github.com/$REPO_OWNER/$REPO_NAME"
     const val RELEASES_LATEST_API_URL = "https://api.github.com/repos/$REPO_OWNER/$REPO_NAME/releases/latest"
+    const val RELEASES_LIST_API_URL = "https://api.github.com/repos/$REPO_OWNER/$REPO_NAME/releases?per_page=5"
     const val VERSION_JSON_RAW_URL = "https://raw.githubusercontent.com/$REPO_OWNER/$REPO_NAME/main/version.json"
     const val VERSION_JSON_CDN_URL = "https://cdn.jsdelivr.net/gh/$REPO_OWNER/$REPO_NAME@main/version.json"
     const val AUTO_CHECK_INTERVAL_MS = 10 * 60 * 1000L
@@ -120,7 +121,7 @@ object BridgeAppUpdater {
     private const val KEY_LAST_CHECK_AT_MS = "last_check_at_ms"
     private const val KEY_LAST_NOTIFIED_KEY = "last_notified_update_key"
     private const val KEY_ETAG_RELEASES = "etag_releases_latest"
-    private const val KEY_ETAG_APK_CONTENTS = "etag_main_apk_contents"
+    private const val KEY_ETAG_RELEASES_LIST = "etag_releases_list"
     private const val KEY_ETAG_VERSION_JSON = "etag_main_version_json"
 
     private val ioScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
@@ -167,19 +168,13 @@ object BridgeAppUpdater {
             try {
                 val token = GitHubStorageSupport.getSavedToken(appCtx)
                 val localFingerprint = readLocalApkFingerprint(appCtx)
-                val lastInstalledSha = prefs.getString(KEY_INSTALLED_SHA, null)
-                val lastInstalledVerCode = prefs.getInt(KEY_INSTALLED_VER_CODE, -1)
 
                 val release = fetchLatestBridgeRelease(
                     prefs = prefs,
                     useEtag = isBackground,
                     currentVersionCode = BuildConfig.VERSION_CODE,
                     currentVersionName = BuildConfig.VERSION_NAME,
-                    localSize = localFingerprint.sizeBytes,
-                    localGitSha = localFingerprint.gitBlobSha,
                     localSha256 = localFingerprint.sha256,
-                    lastInstalledSha = lastInstalledSha,
-                    lastInstalledVersionCode = lastInstalledVerCode,
                     githubToken = token
                 )
                 prefs.edit().putLong(KEY_LAST_CHECK_AT_MS, System.currentTimeMillis()).apply()
@@ -191,7 +186,7 @@ object BridgeAppUpdater {
                             cooldown = HostCooldownGuard.checkCooldown(NetworkCategory.GITHUB_API.cooldownBucket)
                         )
                         _state.value = BridgeUpdateState.Error(
-                            rateMsg ?: "APK не найден в релизах или ветке main"
+                            rateMsg ?: "В GitHub Releases пока нет опубликованных APK-сборок"
                         )
                     }
                     return@launch
@@ -539,38 +534,41 @@ object BridgeAppUpdater {
         useEtag: Boolean,
         currentVersionCode: Int,
         currentVersionName: String,
-        localSize: Long,
-        localGitSha: String?,
         localSha256: String?,
-        lastInstalledSha: String?,
-        lastInstalledVersionCode: Int,
         githubToken: String
     ): RemoteApkRelease? = withContext(Dispatchers.IO) {
-        val releaseCandidate = tryFetchFromReleasesLatest(
+        val latestCandidate = tryFetchFromReleasesLatest(
             prefs = prefs,
             useEtag = useEtag,
             currentVersionCode = currentVersionCode,
             currentVersionName = currentVersionName,
-            localSize = localSize,
             localSha256 = localSha256,
             token = githubToken
         )
-        if (releaseCandidate != null) {
-            return@withContext releaseCandidate
+        if (latestCandidate != null && (useEtag || latestCandidate.isUpdateAvailable)) {
+            return@withContext latestCandidate
         }
 
-        tryFetchFromMainBranch(
+        val listCandidate = tryFetchFromReleasesList(
             prefs = prefs,
             useEtag = useEtag,
             currentVersionCode = currentVersionCode,
             currentVersionName = currentVersionName,
-            localSize = localSize,
-            localGitSha = localGitSha,
             localSha256 = localSha256,
-            lastInstalledSha = lastInstalledSha,
-            lastInstalledVersionCode = lastInstalledVersionCode,
             token = githubToken
         )
+
+        when {
+            listCandidate != null && latestCandidate != null -> {
+                if (compareSemver(listCandidate.versionName, latestCandidate.versionName) > 0) {
+                    listCandidate
+                } else {
+                    latestCandidate
+                }
+            }
+            listCandidate != null -> listCandidate
+            else -> latestCandidate
+        }
     }
 
     private fun tryFetchFromReleasesLatest(
@@ -578,7 +576,6 @@ object BridgeAppUpdater {
         useEtag: Boolean,
         currentVersionCode: Int,
         currentVersionName: String,
-        localSize: Long,
         localSha256: String?,
         token: String
     ): RemoteApkRelease? {
@@ -590,42 +587,196 @@ object BridgeAppUpdater {
         val prevEtag = if (useEtag) prefs.getString(KEY_ETAG_RELEASES, null) else null
         val res = httpGetWithEtag(url, token = token, acceptJson = true, ifNoneMatch = prevEtag, noCache = !useEtag)
         if (res.notModified) {
-            return lastReleaseMeta?.takeIf { it.sourceLabel.startsWith("GitHub Releases") }
+            return lastReleaseMeta?.takeIf { it.sourceLabel.startsWith("GitHub") }
         }
         res.etag?.let { prefs.edit().putString(KEY_ETAG_RELEASES, it).apply() }
         val body = res.body ?: return null
         val json = runCatching { JSONObject(body) }.getOrNull() ?: return null
+        return parseAndEvaluateReleaseObject(
+            json = json,
+            prefs = prefs,
+            useEtag = useEtag,
+            currentVersionCode = currentVersionCode,
+            currentVersionName = currentVersionName,
+            localSha256 = localSha256,
+            token = token
+        )
+    }
+
+    private fun tryFetchFromReleasesList(
+        prefs: android.content.SharedPreferences,
+        useEtag: Boolean,
+        currentVersionCode: Int,
+        currentVersionName: String,
+        localSha256: String?,
+        token: String
+    ): RemoteApkRelease? {
+        val url = if (useEtag) {
+            RELEASES_LIST_API_URL
+        } else {
+            "$RELEASES_LIST_API_URL&_=${System.currentTimeMillis()}"
+        }
+        val prevEtag = if (useEtag) prefs.getString(KEY_ETAG_RELEASES_LIST, null) else null
+        val res = httpGetWithEtag(url, token = token, acceptJson = true, ifNoneMatch = prevEtag, noCache = !useEtag)
+        if (res.notModified) {
+            return lastReleaseMeta?.takeIf { it.sourceLabel.startsWith("GitHub") }
+        }
+        res.etag?.let { prefs.edit().putString(KEY_ETAG_RELEASES_LIST, it).apply() }
+        val body = res.body ?: return null
+        val arr = runCatching { JSONArray(body) }.getOrNull() ?: return null
+        val bestJson = selectBestReleaseFromArray(arr) ?: return null
+        return parseAndEvaluateReleaseObject(
+            json = bestJson,
+            prefs = prefs,
+            useEtag = useEtag,
+            currentVersionCode = currentVersionCode,
+            currentVersionName = currentVersionName,
+            localSha256 = localSha256,
+            token = token
+        )
+    }
+
+    internal data class ReleaseAssetEntry(
+        val name: String,
+        val downloadUrl: String,
+        val sizeBytes: Long
+    )
+
+    internal data class ReleaseCandidateEntry(
+        val tagName: String,
+        val draft: Boolean,
+        val prerelease: Boolean,
+        val publishedAt: String,
+        val assets: List<ReleaseAssetEntry>
+    )
+
+    internal fun selectBestReleaseEntry(candidates: List<ReleaseCandidateEntry>): ReleaseCandidateEntry? {
+        var best: ReleaseCandidateEntry? = null
+        var bestTag = ""
+        for (item in candidates) {
+            if (item.draft) continue
+            if (selectApkAssetEntry(item.assets) == null) continue
+            val tag = normalizeVersionLabel(item.tagName)
+            if (best == null) {
+                best = item
+                bestTag = tag
+                continue
+            }
+            val cmp = when {
+                tag.isNotBlank() && bestTag.isNotBlank() -> compareSemver(tag, bestTag)
+                tag.isNotBlank() -> 1
+                bestTag.isNotBlank() -> -1
+                else -> 0
+            }
+            val isBetter = if (cmp != 0) cmp > 0 else item.publishedAt > best.publishedAt
+            if (isBetter) {
+                best = item
+                bestTag = tag
+            }
+        }
+        return best
+    }
+
+    internal fun selectApkAssetEntry(assets: List<ReleaseAssetEntry>): ReleaseAssetEntry? {
+        var chosen: ReleaseAssetEntry? = null
+        var chosenScore = Int.MIN_VALUE
+        for (asset in assets) {
+            val lower = asset.name.trim().lowercase(Locale.US)
+            if (!lower.endsWith(".apk") || asset.downloadUrl.isBlank()) continue
+            var score = 0
+            if (lower.contains("clawd")) score += 2
+            if (lower.contains("release")) score += 2
+            if (!lower.contains("debug")) score += 1
+            if (chosen == null || score > chosenScore) {
+                chosen = asset
+                chosenScore = score
+            }
+        }
+        return chosen
+    }
+
+    internal fun selectSha256AssetEntry(assets: List<ReleaseAssetEntry>, bestApkName: String): ReleaseAssetEntry? {
+        var chosen: ReleaseAssetEntry? = null
+        var chosenScore = Int.MIN_VALUE
+        val expectedExactName = "${bestApkName.trim().lowercase(Locale.US)}.sha256"
+        for (asset in assets) {
+            val lower = asset.name.trim().lowercase(Locale.US)
+            if (!lower.endsWith(".sha256") || asset.downloadUrl.isBlank()) continue
+            val score = when {
+                lower == expectedExactName -> 3
+                lower.contains("clawd") -> 2
+                else -> 1
+            }
+            if (chosen == null || score > chosenScore) {
+                chosen = asset
+                chosenScore = score
+            }
+        }
+        return chosen
+    }
+
+    private fun parseAssetEntries(assets: JSONArray): List<ReleaseAssetEntry> {
+        val result = mutableListOf<ReleaseAssetEntry>()
+        for (i in 0 until assets.length()) {
+            val asset = assets.optJSONObject(i) ?: continue
+            result.add(
+                ReleaseAssetEntry(
+                    name = asset.optString("name").trim(),
+                    downloadUrl = asset.optString("browser_download_url").trim(),
+                    sizeBytes = asset.optLong("size", -1L)
+                )
+            )
+        }
+        return result
+    }
+
+    internal fun selectBestReleaseFromArray(releases: JSONArray): JSONObject? {
+        val paired = mutableListOf<Pair<ReleaseCandidateEntry, JSONObject>>()
+        for (i in 0 until releases.length()) {
+            val item = releases.optJSONObject(i) ?: continue
+            val assets = item.optJSONArray("assets") ?: continue
+            paired.add(
+                ReleaseCandidateEntry(
+                    tagName = item.optString("tag_name").trim(),
+                    draft = item.optBoolean("draft", false),
+                    prerelease = item.optBoolean("prerelease", false),
+                    publishedAt = item.optString("published_at").trim(),
+                    assets = parseAssetEntries(assets)
+                ) to item
+            )
+        }
+        val bestEntry = selectBestReleaseEntry(paired.map { it.first }) ?: return null
+        return paired.firstOrNull { it.first === bestEntry }?.second
+    }
+
+    private fun parseAndEvaluateReleaseObject(
+        json: JSONObject,
+        prefs: android.content.SharedPreferences,
+        useEtag: Boolean,
+        currentVersionCode: Int,
+        currentVersionName: String,
+        localSha256: String?,
+        token: String
+    ): RemoteApkRelease? {
+        if (json.optBoolean("draft", false)) return null
+        val assets = json.optJSONArray("assets") ?: return null
+        val assetEntries = parseAssetEntries(assets)
+        val apkAsset = selectApkAssetEntry(assetEntries) ?: return null
+
+        val bestApkName = apkAsset.name
+        val bestUrl = apkAsset.downloadUrl
+        val bestSize = apkAsset.sizeBytes
+        if (bestUrl.isBlank()) return null
+
+        val shaAsset = selectSha256AssetEntry(assetEntries, bestApkName)
+        val shaAssetUrl = shaAsset?.downloadUrl.orEmpty()
+
         val tagName = json.optString("tag_name").trim()
         val releaseName = json.optString("name").trim()
         val releaseBody = json.optString("body").trim()
         val publishedAt = json.optString("published_at").trim()
         val authorLogin = json.optJSONObject("author")?.optString("login").orEmpty()
-        val assets = json.optJSONArray("assets") ?: return null
-
-        var bestApkName = ""
-        var bestUrl = ""
-        var bestSize = -1L
-        var shaAssetUrl = ""
-
-        for (i in 0 until assets.length()) {
-            val asset = assets.optJSONObject(i) ?: continue
-            val name = asset.optString("name")
-            val dl = asset.optString("browser_download_url")
-            val lower = name.lowercase(Locale.US)
-            if (lower.endsWith(".apk") && dl.isNotBlank()) {
-                if (bestApkName.isEmpty() || name.contains("clawd", ignoreCase = true)) {
-                    bestApkName = name
-                    bestUrl = dl
-                    bestSize = asset.optLong("size", -1L)
-                }
-            } else if (lower.endsWith(".sha256") && dl.isNotBlank()) {
-                if (shaAssetUrl.isEmpty() || lower.contains("clawd")) {
-                    shaAssetUrl = dl
-                }
-            }
-        }
-
-        if (bestUrl.isBlank()) return null
+        val isPrerelease = json.optBoolean("prerelease", false)
 
         var expectedSha256 = ""
         if (shaAssetUrl.isNotBlank()) {
@@ -656,28 +807,14 @@ object BridgeAppUpdater {
             expectedSha256 = versionMeta.sha256
         }
 
-        val exactShaMatchesLocal = expectedSha256.isNotBlank() &&
-            !localSha256.isNullOrBlank() &&
-            expectedSha256.equals(localSha256, ignoreCase = true)
-
-        val semverCmp = if (cleanRemoteVer.isNotBlank()) {
-            compareSemver(cleanRemoteVer, currentVersionName)
-        } else 0
-        val sizeRebuild = !exactShaMatchesLocal &&
-            semverCmp == 0 &&
-            (matchingVersionCode == null || matchingVersionCode > currentVersionCode) &&
-            bestSize > 0L && localSize > 0L && bestSize != localSize
-
-        val isNewer = when {
-            exactShaMatchesLocal -> false
-            matchingVersionCode != null && matchingVersionCode <= currentVersionCode -> false
-            matchingVersionCode != null && matchingVersionCode > currentVersionCode -> true
-            cleanRemoteVer.isBlank() -> false
-            semverCmp > 0 -> true
-            semverCmp < 0 -> false
-            sizeRebuild -> true
-            else -> false
-        }
+        val evaluation = evaluateReleaseUpdate(
+            remoteTagName = tagName,
+            remoteVersionCode = matchingVersionCode,
+            expectedSha256 = expectedSha256,
+            currentVersionCode = currentVersionCode,
+            currentVersionName = currentVersionName,
+            localSha256 = localSha256
+        )
 
         val changelog = buildChangelogItems(
             versionJsonChangelog = emptyList(),
@@ -685,23 +822,55 @@ object BridgeAppUpdater {
             releaseBody = releaseBody
         )
 
+        val labelPrefix = if (isPrerelease) "GitHub Pre-release" else "GitHub Releases"
         return RemoteApkRelease(
-            sourceLabel = "GitHub Releases ($tagName)",
+            sourceLabel = "$labelPrefix ($tagName)",
             versionCode = matchingVersionCode,
             versionName = cleanRemoteVer.ifBlank { tagName },
             apkName = bestApkName,
             downloadUrl = bestUrl,
             sizeBytes = bestSize,
             remoteSha = "",
-            isUpdateAvailable = isNewer,
-            isRebuildWithSameVersion = sizeRebuild,
-            commitShaShort = tagName.take(12),
+            isUpdateAvailable = evaluation.isUpdateAvailable,
+            isRebuildWithSameVersion = false,
+            commitShaShort = tagName.take(24),
             commitDateIso = publishedAt,
             commitAuthor = authorLogin,
             commitMessage = releaseName.ifBlank { "Релиз $tagName" },
             changelogItems = changelog,
             expectedSha256 = expectedSha256,
             releaseNotes = releaseBody
+        )
+    }
+
+    internal fun evaluateReleaseUpdate(
+        remoteTagName: String,
+        remoteVersionCode: Int?,
+        expectedSha256: String,
+        currentVersionCode: Int,
+        currentVersionName: String,
+        localSha256: String?
+    ): UpdateEvaluation {
+        val exactShaMatchesLocal = expectedSha256.isNotBlank() &&
+            !localSha256.isNullOrBlank() &&
+            expectedSha256.equals(localSha256, ignoreCase = true)
+        if (exactShaMatchesLocal) {
+            return UpdateEvaluation(isUpdateAvailable = false, matchedByArtifactDiff = false)
+        }
+        if (remoteVersionCode != null) {
+            return UpdateEvaluation(
+                isUpdateAvailable = remoteVersionCode > currentVersionCode,
+                matchedByArtifactDiff = false
+            )
+        }
+        val cleanRemoteVer = normalizeVersionLabel(remoteTagName)
+        if (cleanRemoteVer.isBlank()) {
+            return UpdateEvaluation(isUpdateAvailable = false, matchedByArtifactDiff = false)
+        }
+        val semverCmp = compareSemver(cleanRemoteVer, currentVersionName)
+        return UpdateEvaluation(
+            isUpdateAvailable = semverCmp > 0,
+            matchedByArtifactDiff = false
         )
     }
 
@@ -740,242 +909,6 @@ object BridgeAppUpdater {
             parsedMeta = cdnRes.body?.let { parseVersionJson(it) }
         }
         return parsedMeta
-    }
-
-    private fun tryFetchFromMainBranch(
-        prefs: android.content.SharedPreferences,
-        useEtag: Boolean,
-        currentVersionCode: Int,
-        currentVersionName: String,
-        localSize: Long,
-        localGitSha: String?,
-        localSha256: String?,
-        lastInstalledSha: String?,
-        lastInstalledVersionCode: Int,
-        token: String
-    ): RemoteApkRelease? {
-        val cacheBust = System.currentTimeMillis()
-        val versionJsonUrl = if (useEtag) {
-            VERSION_JSON_RAW_URL
-        } else {
-            "$VERSION_JSON_RAW_URL?t=$cacheBust"
-        }
-        val prevVerEtag = if (useEtag) prefs.getString(KEY_ETAG_VERSION_JSON, null) else null
-        val versionRes = httpGetWithEtag(
-            versionJsonUrl,
-            token = token,
-            acceptJson = false,
-            ifNoneMatch = prevVerEtag,
-            noCache = !useEtag
-        )
-        if (!versionRes.notModified) {
-            versionRes.etag?.let { prefs.edit().putString(KEY_ETAG_VERSION_JSON, it).apply() }
-        }
-        var parsedMeta = versionRes.body?.let { parseVersionJson(it) }
-
-        if (parsedMeta == null && !versionRes.notModified) {
-            val cdnUrl = if (useEtag) VERSION_JSON_CDN_URL else "$VERSION_JSON_CDN_URL?t=$cacheBust"
-            val cdnRes = httpGetWithEtag(cdnUrl, token = "", acceptJson = false, ifNoneMatch = null, noCache = !useEtag)
-            parsedMeta = cdnRes.body?.let { parseVersionJson(it) }
-        }
-
-        if (parsedMeta == null && !versionRes.notModified) {
-            val gradleUrl = "https://raw.githubusercontent.com/$REPO_OWNER/$REPO_NAME/main/app/build.gradle.kts?t=$cacheBust"
-            val gradleRes = httpGetWithEtag(gradleUrl, token = token, acceptJson = false, ifNoneMatch = null, noCache = true)
-            gradleRes.body?.let { parsedMeta = parseGradleVersionInfo(it) }
-        }
-
-        val targetApkName = parsedMeta?.apkName?.ifBlank { null }
-            ?: parsedMeta?.apkUrl?.substringAfterLast('/')?.substringBefore('?')?.takeIf { it.endsWith(".apk", ignoreCase = true) }
-            ?: DEFAULT_APK_NAME
-
-        var foundApkName = targetApkName
-        val explicitApkUrl = parsedMeta?.apkUrl?.trim().orEmpty()
-        var foundDownloadUrl = if (explicitApkUrl.isNotBlank()) {
-            explicitApkUrl
-        } else {
-            "https://raw.githubusercontent.com/$REPO_OWNER/$REPO_NAME/main/$targetApkName?t=$cacheBust"
-        }
-        var foundSize = -1L
-        var foundSha = ""
-        val expectedSha256 = parsedMeta?.sha256.orEmpty()
-
-        val shouldInspectMainApkContents = explicitApkUrl.isBlank() ||
-            explicitApkUrl.contains("raw.githubusercontent.com/$REPO_OWNER/$REPO_NAME/", ignoreCase = true)
-
-        if (shouldInspectMainApkContents) {
-            val singleContentUrl = if (useEtag) {
-                "https://api.github.com/repos/$REPO_OWNER/$REPO_NAME/contents/$targetApkName?ref=main"
-            } else {
-                "https://api.github.com/repos/$REPO_OWNER/$REPO_NAME/contents/$targetApkName?ref=main&_=$cacheBust"
-            }
-            val prevApkEtag = if (useEtag) prefs.getString(KEY_ETAG_APK_CONTENTS, null) else null
-            val apkContentRes = httpGetWithEtag(
-                singleContentUrl,
-                token = token,
-                acceptJson = true,
-                ifNoneMatch = prevApkEtag,
-                noCache = !useEtag
-            )
-            if (apkContentRes.notModified && versionRes.notModified && lastReleaseMeta != null) {
-                return lastReleaseMeta
-            }
-            if (!apkContentRes.notModified) {
-                apkContentRes.etag?.let { prefs.edit().putString(KEY_ETAG_APK_CONTENTS, it).apply() }
-            }
-
-            apkContentRes.body?.let { body ->
-                runCatching {
-                    val obj = JSONObject(body)
-                    if (obj.optString("type") == "file") {
-                        foundApkName = obj.optString("name", targetApkName)
-                        foundSize = obj.optLong("size", -1L)
-                        foundSha = obj.optString("sha", "").trim()
-                        val dl = obj.optString("download_url")
-                        if (dl.isNotBlank() && explicitApkUrl.isBlank()) {
-                            foundDownloadUrl = appendCacheBusterIfSafe(dl, cacheBust)
-                        }
-                    }
-                }
-            }
-
-            if (foundSize <= 0L && explicitApkUrl.isBlank()) {
-                val contentsRootUrl = "https://api.github.com/repos/$REPO_OWNER/$REPO_NAME/contents?ref=main&_=$cacheBust"
-                val contentsRes = httpGetWithEtag(contentsRootUrl, token = token, acceptJson = true, ifNoneMatch = null, noCache = true)
-                contentsRes.body?.let { contentsText ->
-                    runCatching {
-                        val arr = JSONArray(contentsText)
-                        val apkCandidates = mutableListOf<JSONObject>()
-                        for (i in 0 until arr.length()) {
-                            val item = arr.optJSONObject(i) ?: continue
-                            val name = item.optString("name")
-                            if (item.optString("type") == "file" && name.lowercase(Locale.US).endsWith(".apk")) {
-                                apkCandidates.add(item)
-                            }
-                        }
-                        val chosen = apkCandidates.firstOrNull { it.optString("name").equals(targetApkName, ignoreCase = true) }
-                            ?: apkCandidates.firstOrNull { it.optString("name").contains("clawd", ignoreCase = true) }
-                            ?: apkCandidates.firstOrNull()
-                        if (chosen != null) {
-                            foundApkName = chosen.optString("name", targetApkName)
-                            val dl = chosen.optString("download_url")
-                            if (dl.isNotBlank()) foundDownloadUrl = appendCacheBusterIfSafe(dl, cacheBust)
-                            foundSize = chosen.optLong("size", -1L)
-                            foundSha = chosen.optString("sha", "").trim()
-                        }
-                    }
-                }
-            }
-        } else if (versionRes.notModified && lastReleaseMeta != null) {
-            return lastReleaseMeta
-        }
-
-        val remoteCode = parsedMeta?.versionCode
-        val remoteName = parsedMeta?.versionName?.let(::normalizeVersionLabel) ?: ""
-
-        if (remoteCode == null && remoteName.isBlank() && foundSize <= 0L) {
-            return null
-        }
-
-        val sha256MatchesLocal = expectedSha256.isNotBlank() &&
-            !localSha256.isNullOrBlank() &&
-            expectedSha256.equals(localSha256, ignoreCase = true)
-
-        val evaluation = if (sha256MatchesLocal || (remoteCode != null && remoteCode <= currentVersionCode && foundSize <= 0L)) {
-            UpdateEvaluation(isUpdateAvailable = false, matchedByArtifactDiff = false)
-        } else {
-            evaluateMainBranchUpdate(
-                remoteCode = remoteCode,
-                remoteName = remoteName,
-                remoteSize = foundSize,
-                remoteSha = foundSha,
-                currentVersionCode = currentVersionCode,
-                currentVersionName = currentVersionName,
-                localSize = localSize,
-                localGitSha = localGitSha,
-                lastInstalledSha = lastInstalledSha,
-                lastInstalledVersionCode = lastInstalledVersionCode
-            )
-        }
-
-        var commitShaShort = ""
-        var commitDateIso = ""
-        var commitAuthor = ""
-        var commitMessage = ""
-        val recentCommitMessages = mutableListOf<String>()
-
-        if (evaluation.isUpdateAvailable || !useEtag) {
-            if (foundSize > 0L) {
-                val apkCommitUrl = "https://api.github.com/repos/$REPO_OWNER/$REPO_NAME/commits?path=$foundApkName&sha=main&per_page=1"
-                httpGetWithEtag(apkCommitUrl, token = token, acceptJson = true, ifNoneMatch = null, noCache = false).body?.let { jsonBody ->
-                    runCatching {
-                        val arr = JSONArray(jsonBody)
-                        val first = arr.optJSONObject(0)
-                        if (first != null) {
-                            commitShaShort = first.optString("sha").take(7)
-                            val commitObj = first.optJSONObject("commit")
-                            commitMessage = commitObj?.optString("message").orEmpty().trim()
-                            val authorObj = commitObj?.optJSONObject("author")
-                            commitAuthor = authorObj?.optString("name").orEmpty().trim()
-                            commitDateIso = authorObj?.optString("date").orEmpty().trim()
-                        }
-                    }
-                }
-            }
-
-            val recentCommitsUrl = "https://api.github.com/repos/$REPO_OWNER/$REPO_NAME/commits?sha=main&per_page=6"
-            httpGetWithEtag(recentCommitsUrl, token = token, acceptJson = true, ifNoneMatch = null, noCache = false).body?.let { jsonBody ->
-                runCatching {
-                    val arr = JSONArray(jsonBody)
-                    for (i in 0 until arr.length()) {
-                        val c = arr.optJSONObject(i)?.optJSONObject("commit")?.optString("message").orEmpty().trim()
-                        if (c.isNotBlank()) recentCommitMessages.add(c)
-                    }
-                    if (commitMessage.isBlank() && arr.length() > 0) {
-                        val first = arr.optJSONObject(0)
-                        commitShaShort = first.optString("sha").take(7)
-                        val commitObj = first.optJSONObject("commit")
-                        commitMessage = commitObj?.optString("message").orEmpty().trim()
-                        commitAuthor = commitObj?.optJSONObject("author")?.optString("name").orEmpty().trim()
-                        commitDateIso = commitObj?.optJSONObject("author")?.optString("date").orEmpty().trim()
-                    }
-                }
-            }
-        }
-
-        val notesText = parsedMeta?.releaseNotes.orEmpty()
-        val changelog = buildChangelogItems(
-            versionJsonChangelog = parsedMeta?.changelog.orEmpty(),
-            commitMessages = recentCommitMessages,
-            releaseBody = notesText.ifBlank { commitMessage }
-        )
-
-        return RemoteApkRelease(
-            sourceLabel = if (explicitApkUrl.isNotBlank()) "version.json (main)" else "Ветка main",
-            versionCode = remoteCode,
-            versionName = remoteName.ifBlank { if (remoteCode != null) "build $remoteCode" else "main" },
-            apkName = foundApkName,
-            downloadUrl = foundDownloadUrl,
-            sizeBytes = foundSize,
-            remoteSha = foundSha,
-            isUpdateAvailable = evaluation.isUpdateAvailable,
-            isRebuildWithSameVersion = evaluation.matchedByArtifactDiff,
-            commitShaShort = commitShaShort,
-            commitDateIso = commitDateIso,
-            commitAuthor = commitAuthor,
-            commitMessage = commitMessage,
-            changelogItems = changelog,
-            expectedSha256 = expectedSha256,
-            releaseNotes = notesText
-        )
-    }
-
-    private fun appendCacheBusterIfSafe(url: String, ts: Long): String {
-        if (url.contains("token=", ignoreCase = true) || url.contains("Signature=", ignoreCase = true)) {
-            return url
-        }
-        val sep = if (url.contains('?')) '&' else '?'
-        return "${url}${sep}t=$ts"
     }
 
     private fun readLocalApkFingerprint(context: Context): LocalApkFingerprint {
@@ -1382,53 +1315,5 @@ object BridgeAppUpdater {
             }
             md.digest().joinToString("") { "%02x".format(it) }
         }.getOrNull()
-    }
-
-    internal fun evaluateMainBranchUpdate(
-        remoteCode: Int?,
-        remoteName: String,
-        remoteSize: Long,
-        remoteSha: String,
-        currentVersionCode: Int,
-        currentVersionName: String,
-        localSize: Long,
-        localGitSha: String?,
-        lastInstalledSha: String?,
-        lastInstalledVersionCode: Int
-    ): UpdateEvaluation {
-        if (remoteCode != null) {
-            if (remoteCode > currentVersionCode) {
-                return UpdateEvaluation(isUpdateAvailable = true, matchedByArtifactDiff = false)
-            }
-            if (remoteCode < currentVersionCode) {
-                return UpdateEvaluation(isUpdateAvailable = false, matchedByArtifactDiff = false)
-            }
-        } else if (remoteName.isNotBlank()) {
-            val cmp = compareSemver(remoteName, currentVersionName)
-            if (cmp > 0) {
-                return UpdateEvaluation(isUpdateAvailable = true, matchedByArtifactDiff = false)
-            }
-            if (cmp < 0) {
-                return UpdateEvaluation(isUpdateAvailable = false, matchedByArtifactDiff = false)
-            }
-        }
-
-        if (remoteSha.isNotBlank() &&
-            remoteSha.equals(lastInstalledSha, ignoreCase = true) &&
-            lastInstalledVersionCode == currentVersionCode
-        ) {
-            return UpdateEvaluation(isUpdateAvailable = false, matchedByArtifactDiff = false)
-        }
-
-        val sizeDiffers = remoteSize > 0L && localSize > 0L && remoteSize != localSize
-        val shaDiffers = remoteSha.isNotBlank() &&
-            !localGitSha.isNullOrBlank() &&
-            !remoteSha.equals(localGitSha, ignoreCase = true)
-
-        return if (sizeDiffers || shaDiffers) {
-            UpdateEvaluation(isUpdateAvailable = true, matchedByArtifactDiff = true)
-        } else {
-            UpdateEvaluation(isUpdateAvailable = false, matchedByArtifactDiff = false)
-        }
     }
 }
