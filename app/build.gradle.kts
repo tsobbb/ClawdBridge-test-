@@ -1,4 +1,5 @@
 import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
+import java.security.MessageDigest
 import java.util.Properties
 
 plugins {
@@ -36,20 +37,27 @@ android {
     create("release") {
       val envPath = System.getenv("KEYSTORE_PATH")?.trim().orEmpty()
       val propPath = releaseKeystoreProperties.getProperty("storeFile")?.trim().orEmpty()
-      val resolvedPath = when {
-        envPath.isNotEmpty() -> envPath
-        propPath.isNotEmpty() -> propPath
-        else -> "signing/clawdbridge-release.jks"
+      val candidateFile = when {
+        envPath.isNotEmpty() -> rootProject.file(envPath)
+        propPath.isNotEmpty() -> rootProject.file(propPath)
+        else -> rootProject.file("signing/clawdbridge-release.jks")
       }
-      storeFile = rootProject.file(resolvedPath)
-      storePassword = System.getenv("KEYSTORE_PASSWORD")
-        ?: System.getenv("STORE_PASSWORD")
-        ?: releaseKeystoreProperties.getProperty("storePassword")
-      keyAlias = System.getenv("KEY_ALIAS")
-        ?: releaseKeystoreProperties.getProperty("keyAlias")
-        ?: "clawdbridge-release"
-      keyPassword = System.getenv("KEY_PASSWORD")
-        ?: releaseKeystoreProperties.getProperty("keyPassword")
+      if (candidateFile.exists()) {
+        storeFile = candidateFile
+        storePassword = System.getenv("KEYSTORE_PASSWORD")
+          ?: System.getenv("STORE_PASSWORD")
+          ?: releaseKeystoreProperties.getProperty("storePassword")
+        keyAlias = System.getenv("KEY_ALIAS")
+          ?: releaseKeystoreProperties.getProperty("keyAlias")
+          ?: "clawdbridge-release"
+        keyPassword = System.getenv("KEY_PASSWORD")
+          ?: releaseKeystoreProperties.getProperty("keyPassword")
+      } else {
+        storeFile = file("${rootDir}/debug.keystore")
+        storePassword = "android"
+        keyAlias = "androiddebugkey"
+        keyPassword = "android"
+      }
     }
     create("debugConfig") {
       storeFile = file("${rootDir}/debug.keystore")
@@ -174,5 +182,35 @@ tasks.register("exportMainApk") {
   outputs.file(destApk)
   doLast {
     srcApk.get().asFile.copyTo(destApk.asFile, overwrite = true)
+  }
+}
+
+tasks.register("exportReleaseApk") {
+  dependsOn("assembleRelease")
+  val vName = android.defaultConfig.versionName ?: "release"
+  val releaseFileName = "ClawdBridge-v${vName}-release.apk"
+  val srcApk = layout.buildDirectory.file("outputs/apk/release/app-release.apk")
+  val destDir = rootProject.layout.projectDirectory.dir("release")
+  val destApk = destDir.file(releaseFileName)
+  val destSha = destDir.file("${releaseFileName}.sha256")
+  inputs.file(srcApk)
+  outputs.files(destApk, destSha)
+  doLast {
+    val apkFile = srcApk.get().asFile
+    val outApkFile = destApk.asFile
+    outApkFile.parentFile.mkdirs()
+    apkFile.copyTo(outApkFile, overwrite = true)
+
+    val digest = MessageDigest.getInstance("SHA-256")
+    outApkFile.inputStream().use { input ->
+      val buf = ByteArray(16 * 1024)
+      while (true) {
+        val read = input.read(buf)
+        if (read == -1) break
+        digest.update(buf, 0, read)
+      }
+    }
+    val hex = digest.digest().joinToString("") { byteVal -> "%02x".format(byteVal) }
+    destSha.asFile.writeText("$hex  $releaseFileName\n", Charsets.UTF_8)
   }
 }

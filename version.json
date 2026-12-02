@@ -3,6 +3,6 @@
   "versionName": "2.3.0-test.1",
   "apkName": "ClawdBridge-v2.3.0-test.1-release.apk",
   "apkUrl": "https://github.com/tsobbb/ClawdBridge-test-/releases/download/v2.3.0-test.1/ClawdBridge-v2.3.0-test.1-release.apk",
-  "sha256": "448336512a5bf1f0eb5b75393037320d0b3f36410f1b9bc919aa94f723162fae",
+  "sha256": "ffe150d14c743b4152d56774c90f3c92e3bdbe609224f1d03288d4fec6647b0c",
   "releaseNotes": "Тестовая сборка 2.3.0-test.1: R8 оптимизация, диагностика источников лирики, персональные настройки треков и проверка SHA-256 обновлений."
 }
