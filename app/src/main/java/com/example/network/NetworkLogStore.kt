@@ -14,6 +14,8 @@ enum class NetworkCategory(val label: String, val cooldownBucket: String) {
     GITHUB_API("GitHub API", "github_api"),
     GITHUB_RAW("GitHub Raw", "github_raw"),
     LRCLIB("LRCLIB", "lrclib"),
+    LYRICSPLUS("LyricsPlus", "lyricsplus"),
+    BETTERLYRICS("BetterLyrics", "betterlyrics"),
     NETEASE("NetEase", "netease"),
     KUGOU("KuGou", "kugou"),
     MEGALOBIZ("Megalobiz", "megalobiz"),
@@ -94,10 +96,13 @@ object HostCooldownGuard {
             host == "api.github.com" || host.endsWith(".api.github.com") -> NetworkCategory.GITHUB_API
             host.contains("githubusercontent.com") || host == "github.com" || host.endsWith(".github.com") -> NetworkCategory.GITHUB_RAW
             host.contains("lrclib.net") -> NetworkCategory.LRCLIB
+            host.contains("lyricsplus") -> NetworkCategory.LYRICSPLUS
+            host.startsWith("unison.") -> NetworkCategory.UNISON
+            host.contains("betterlyrics.org") || host.contains("lyrics-api.boidu.dev") || host.contains("lyrics-api.binimum.org") -> NetworkCategory.BETTERLYRICS
             host.contains("163.com") || host.contains("netease") -> NetworkCategory.NETEASE
             host.contains("kugou.com") -> NetworkCategory.KUGOU
             host.contains("megalobiz.com") -> NetworkCategory.MEGALOBIZ
-            host.contains("betterlyrics.org") || host.contains("music.youtube.com") -> NetworkCategory.UNISON
+            host.contains("music.youtube.com") -> NetworkCategory.UNISON
             host.contains("genius.com") -> NetworkCategory.GENIUS
             host.contains("lyrics.ovh") -> NetworkCategory.LYRICS_OVH
             host.contains("azlyrics.com") -> NetworkCategory.AZLYRICS

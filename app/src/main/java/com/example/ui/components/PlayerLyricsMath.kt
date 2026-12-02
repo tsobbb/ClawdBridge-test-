@@ -5,9 +5,11 @@ import com.example.state.LyricsBlurLevel
 import java.util.Locale
 
 internal val LYRICS_PROVIDERS = listOf(
-    "auto" to "Авто (LRCLIB · NetEase · KuGou · Unison)",
+    "auto" to "Авто (LRCLIB · LyricsPlus · BetterLyrics · Unison · NetEase · KuGou)",
     "lrclib" to "LRCLIB (Синхронный)",
-    "unison" to "Unison (BetterLyrics)",
+    "lyricsplus" to "LyricsPlus (KPOE · Пословный)",
+    "betterlyrics" to "BetterLyrics (TTML · Пословный)",
+    "unison" to "Unison (Синхронный)",
     "netease" to "NetEase Cloud Music",
     "kugou" to "KuGou Music",
     "megalobiz" to "Megalobiz (LRC)",
@@ -18,10 +20,11 @@ internal val LYRICS_PROVIDERS = listOf(
 )
 
 internal fun formatLyricsSourceLabel(source: String): String {
-    return if (source.equals("unison", ignoreCase = true)) {
-        "Unison (BetterLyrics)"
-    } else {
-        source.uppercase(Locale.US)
+    return when {
+        source.equals("lyricsplus", ignoreCase = true) -> "LyricsPlus"
+        source.equals("betterlyrics", ignoreCase = true) -> "BetterLyrics"
+        source.equals("unison", ignoreCase = true) -> "Unison"
+        else -> source.uppercase(Locale.US)
     }
 }
 

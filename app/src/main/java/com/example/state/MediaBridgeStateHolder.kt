@@ -614,17 +614,23 @@ object MediaBridgeStateHolder {
         artist: String = "The Weeknd",
         title: String = "Blinding Lights",
         trackDurationMs: Long = 200_000L,
-        ignoreCooldown: Boolean = false
+        ignoreCooldown: Boolean = false,
+        album: String = ""
     ) {
         if (_lyricsDiagnosticsRunning.value) return
         _lyricsDiagnosticsRunning.value = true
+        val resolvedAlbum = album.ifBlank {
+            val active = _playerUiState.value
+            if (active.hasMedia && active.artist == artist && active.title == title) active.album else ""
+        }
         ioScope.launch {
             try {
                 val report = LyricsCatalogResolver.diagnoseAllProviders(
                     rawArtist = artist,
                     rawTitle = title,
                     trackDurationMs = trackDurationMs,
-                    ignoreCooldown = ignoreCooldown
+                    ignoreCooldown = ignoreCooldown,
+                    rawAlbum = resolvedAlbum
                 )
                 _lyricsDiagnosticsReport.value = report
             } finally {
@@ -1245,7 +1251,8 @@ object MediaBridgeStateHolder {
                     rawTitle = latestTrack.title,
                     trackDurationMs = latestTrack.durationMs,
                     forceRefresh = forceRefresh,
-                    preferredProvider = effectiveProvider.takeIf { it != "auto" }
+                    preferredProvider = effectiveProvider.takeIf { it != "auto" },
+                    rawAlbum = latestTrack.album
                 )
                 val restoredRes = if (res.found && !savedCandidateKey.isNullOrBlank()) {
                     val matched = res.candidates.firstOrNull { cand ->

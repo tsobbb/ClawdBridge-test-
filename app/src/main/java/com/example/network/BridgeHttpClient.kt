@@ -2,7 +2,10 @@ package com.example.network
 
 import android.util.Log
 import okhttp3.ConnectionPool
+import okhttp3.Cookie
+import okhttp3.CookieJar
 import okhttp3.Dns
+import okhttp3.HttpUrl
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -17,6 +20,7 @@ import java.io.InterruptedIOException
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.SocketTimeoutException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 /**
@@ -131,8 +135,62 @@ object BridgeHttpClient {
     const val GITHUB_USER_AGENT = "ClawdBridge-Android"
     const val BROWSER_USER_AGENT =
         "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
+    const val DESKTOP_CHROME_USER_AGENT =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
     private val sharedConnectionPool = ConnectionPool(8, 5, TimeUnit.MINUTES)
+
+    private val catalogCookieJar = object : CookieJar {
+        private val store = ConcurrentHashMap<String, MutableList<Cookie>>()
+
+        override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
+            if (cookies.isEmpty()) return
+            val host = url.host.lowercase()
+            val list = store.getOrPut(host) { mutableListOf() }
+            synchronized(list) {
+                val now = System.currentTimeMillis()
+                list.removeAll { existing ->
+                    existing.expiresAt <= now || cookies.any { incoming ->
+                        incoming.name == existing.name && incoming.domain == existing.domain && incoming.path == existing.path
+                    }
+                }
+                cookies.filter { it.expiresAt > now }.forEach { list.add(it) }
+                if (list.size > 32) {
+                    val excess = list.size - 32
+                    repeat(excess) { list.removeAt(0) }
+                }
+            }
+            if (store.size > 64) {
+                val oldestKey = store.keys.firstOrNull { it != host }
+                if (oldestKey != null) store.remove(oldestKey)
+            }
+        }
+
+        override fun loadForRequest(url: HttpUrl): List<Cookie> {
+            val now = System.currentTimeMillis()
+            val matched = mutableListOf<Cookie>()
+            store.entries.forEach { (_, list) ->
+                synchronized(list) {
+                    list.removeAll { it.expiresAt <= now }
+                    list.forEach { cookie ->
+                        if (cookie.matches(url)) {
+                            matched.add(cookie)
+                        }
+                    }
+                }
+            }
+            return matched
+        }
+
+        fun clearForHost(hostContains: String) {
+            val needle = hostContains.lowercase()
+            store.keys.filter { it.contains(needle) }.forEach { store.remove(it) }
+        }
+    }
+
+    fun clearCatalogCookiesForHost(hostContains: String) {
+        catalogCookieJar.clearForHost(hostContains)
+    }
 
     val githubClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
@@ -151,6 +209,7 @@ object BridgeHttpClient {
 
     val catalogClient: OkHttpClient by lazy {
         githubClient.newBuilder()
+            .cookieJar(catalogCookieJar)
             .connectTimeout(8, TimeUnit.SECONDS)
             .readTimeout(10, TimeUnit.SECONDS)
             .writeTimeout(10, TimeUnit.SECONDS)
@@ -251,6 +310,41 @@ object BridgeHttpClient {
         headers: Map<String, String> = emptyMap(),
         customCallTimeoutMs: Long? = null,
         ignoreCooldown: Boolean = false
+    ): DetailedTextResult = postPayloadDetailed(
+        url = url,
+        payload = jsonBody,
+        mediaType = "application/json; charset=utf-8",
+        useCatalogClient = useCatalogClient,
+        headers = headers,
+        customCallTimeoutMs = customCallTimeoutMs,
+        ignoreCooldown = ignoreCooldown
+    )
+
+    fun postFormDetailed(
+        url: String,
+        formBody: String,
+        useCatalogClient: Boolean = true,
+        headers: Map<String, String> = emptyMap(),
+        customCallTimeoutMs: Long? = null,
+        ignoreCooldown: Boolean = false
+    ): DetailedTextResult = postPayloadDetailed(
+        url = url,
+        payload = formBody,
+        mediaType = "application/x-www-form-urlencoded; charset=utf-8",
+        useCatalogClient = useCatalogClient,
+        headers = headers,
+        customCallTimeoutMs = customCallTimeoutMs,
+        ignoreCooldown = ignoreCooldown
+    )
+
+    private fun postPayloadDetailed(
+        url: String,
+        payload: String,
+        mediaType: String,
+        useCatalogClient: Boolean,
+        headers: Map<String, String>,
+        customCallTimeoutMs: Long?,
+        ignoreCooldown: Boolean
     ): DetailedTextResult {
         val baseClient = if (useCatalogClient) catalogClient else githubClient
         val client = if (customCallTimeoutMs != null && customCallTimeoutMs > 0L) {
@@ -261,7 +355,7 @@ object BridgeHttpClient {
             baseClient
         }
         return try {
-            val body = jsonBody.toRequestBody("application/json; charset=utf-8".toMediaType())
+            val body = payload.toRequestBody(mediaType.toMediaType())
             val reqBuilder = Request.Builder().url(url).post(body)
             if (ignoreCooldown) {
                 reqBuilder.tag(BypassCooldownTag::class.java, BypassCooldownTag)

@@ -1,0 +1,274 @@
+package com.example
+
+import com.example.lyrics.LyricsCatalogResolver
+import com.example.lyrics.LyricsSyncMode
+import com.example.network.HostCooldownGuard
+import com.example.network.NetworkCategory
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class LyricsProvidersUpdatedTest {
+
+    @Test
+    fun `BetterLyrics TTML XML DOM parser extracts word-synced lines and skips translations`() {
+        val ttmlXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+              <body>
+                <div>
+                  <p begin="00:13.250" end="00:16.500">
+                    <span begin="00:13.250" end="00:13.650">I've</span>
+                    <span begin="00:13.650" end="00:14.100">been</span>
+                    <span begin="00:14.100" end="00:14.700">tryna</span>
+                    <span begin="00:14.700" end="00:15.300">call</span>
+                    <span ttm:role="x-translation">Я пытался позвонить</span>
+                    <span ttm:role="x-roman">Ya pytalsya</span>
+                  </p>
+                  <p begin="17.10s" end="20.00s">
+                    <span>I've been on my own for long enough</span>
+                  </p>
+                  <p begin="21500ms" end="24000ms">Maybe you can show me how to love</p>
+                </div>
+              </body>
+            </tt>
+        """.trimIndent()
+
+        val escapedXml = ttmlXml
+            .replace("\\", "\\\\")
+            .replace("\"", "\\\"")
+            .replace("\n", "\\n")
+        val wrappedJson = """{"ttml":"$escapedXml"}"""
+        val lines = LyricsCatalogResolver.parseUnisonTtml(wrappedJson)
+        assertEquals(3, lines.size)
+
+        assertEquals(13_250L, lines[0].timeMs)
+        assertEquals("I've been tryna call", lines[0].text)
+        assertFalse(lines[0].text.contains("пытался"))
+        assertEquals(4, lines[0].words.size)
+        assertEquals(13_250L, lines[0].words[0].startMs)
+        assertEquals("I've", lines[0].words[0].text.trim())
+        assertEquals(14_700L, lines[0].words[3].startMs)
+        assertEquals("call", lines[0].words[3].text.trim())
+
+        assertEquals(17_100L, lines[1].timeMs)
+        assertEquals("I've been on my own for long enough", lines[1].text)
+        assertTrue(lines[1].words.isEmpty())
+
+        assertEquals(21_500L, lines[2].timeMs)
+        assertEquals("Maybe you can show me how to love", lines[2].text)
+    }
+
+    @Test
+    fun `LyricsPlus KPOE JSON parser handles Word syllabus and Line-only responses`() {
+        val wordJson = """
+            {
+              "type": "Word",
+              "metadata": {
+                "artist": "The Weeknd",
+                "title": "Blinding Lights",
+                "durationMs": 200040
+              },
+              "lyrics": [
+                {
+                  "time": 13200,
+                  "duration": 2400,
+                  "text": "I've been tryna call",
+                  "syllabus": [
+                    { "time": 13200, "duration": 400, "text": "I've ", "isBackground": false },
+                    { "time": 13600, "duration": 450, "text": "been ", "isBackground": false },
+                    { "time": 14050, "duration": 650, "text": "tryna ", "isBackground": false },
+                    { "time": 14700, "duration": 900, "text": "call", "isBackground": false },
+                    { "time": 14900, "duration": 600, "text": "yeah", "isBackground": true }
+                  ]
+                },
+                {
+                  "time": 17000,
+                  "duration": 2500,
+                  "text": "I've been on my own",
+                  "syllabus": [
+                    { "time": 17000, "duration": 500, "text": "I've ", "isBackground": false },
+                    { "time": 17500, "duration": 2000, "text": "been on my own", "isBackground": false }
+                  ]
+                },
+                {
+                  "time": 21000,
+                  "duration": 2000,
+                  "text": "For long enough",
+                  "syllabus": []
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val parsedWord = LyricsCatalogResolver.parseLyricsPlusJson(wordJson)
+        assertNotNull(parsedWord)
+        assertTrue(parsedWord!!.isWordSynced)
+        assertEquals("The Weeknd", parsedWord.artist)
+        assertEquals("Blinding Lights", parsedWord.title)
+        assertEquals(200, parsedWord.durationSec)
+        assertEquals(3, parsedWord.lines.size)
+        assertEquals(4, parsedWord.lines[0].words.size)
+        assertEquals(14_050L, parsedWord.lines[0].words[2].startMs)
+        assertEquals("tryna", parsedWord.lines[0].words[2].text.trim())
+
+        val lineOnlyJson = """
+            {
+              "type": "Line",
+              "lyrics": [
+                { "time": 1000, "duration": 2000, "text": "Line one" },
+                { "time": 3500, "duration": 2000, "text": "Line two" },
+                { "time": 6000, "duration": 2000, "text": "Line three" }
+              ]
+            }
+        """.trimIndent()
+        val parsedLine = LyricsCatalogResolver.parseLyricsPlusJson(lineOnlyJson)
+        assertNotNull(parsedLine)
+        assertFalse(parsedLine!!.isWordSynced)
+        assertEquals(3, parsedLine.lines.size)
+        assertEquals(3500L, parsedLine.lines[1].timeMs)
+        assertEquals("Line two", parsedLine.lines[1].text)
+    }
+
+    @Test
+    fun `Megalobiz parser handles nested divs, span timestamp fallback, and relative or full links`() {
+        val searchHtml = """
+            <html><body>
+              <a href="/lrc/maker/Blinding+Lights+The+Weeknd.12345">Blinding Lights by The Weeknd</a>
+              <a href="https://www.megalobiz.com/lrc/maker/Blinding+Lights+The+Weeknd.12345">Duplicate Full Link</a>
+              <a href="https://www.megalobiz.com/lrc/maker/After+Hours.9999">The Weeknd - After Hours</a>
+            </body></html>
+        """.trimIndent()
+        val links = LyricsCatalogResolver.parseMegalobizSearchLinks(searchHtml)
+        assertEquals(2, links.size)
+        assertEquals("/lrc/maker/Blinding+Lights+The+Weeknd.12345", links[0].first)
+        assertEquals("Blinding Lights by The Weeknd", links[0].second)
+        assertEquals("/lrc/maker/After+Hours.9999", links[1].first)
+
+        val nestedDivHtml = """
+            <html><body>
+              <div id="lrc_99_details" class="lyrics_details">
+                <div class="lrc_meta"><div>[ar:The Weeknd]</div><div>[ti:Blinding Lights]</div></div>
+                [00:13.20]I&#8217;ve been tryna call<br/>
+                [00:17.10]I've been on my own for long enough<br/>
+                [00:21.40]Maybe you can show me how to love
+              </div>
+            </body></html>
+        """.trimIndent()
+        val extractedDiv = LyricsCatalogResolver.extractMegalobizLrc(nestedDivHtml)
+        assertTrue(extractedDiv.contains("[00:13.20]I’ve been tryna call"))
+        assertTrue(extractedDiv.contains("[00:21.40]Maybe you can show me how to love"))
+
+        val spanFallbackHtml = """
+            <html><body>
+              <span class="lrc_line">[00:13.20]Line one from span</span>
+              <span class="lrc_line">[00:17.10]Line two from span</span>
+              <span class="lrc_line">[00:21.40]Line three from span</span>
+            </body></html>
+        """.trimIndent()
+        val extractedSpan = LyricsCatalogResolver.extractMegalobizLrc(spanFallbackHtml)
+        val spanLines = LyricsCatalogResolver.parseLrcLines(extractedSpan)
+        assertEquals(3, spanLines.size)
+        assertEquals("Line two from span", spanLines[1].text)
+    }
+
+    @Test
+    fun `AZLyrics slug builder normalizes leading the, diacritics, punctuation, and skips non-Latin`() {
+        assertEquals(
+            "https://www.azlyrics.com/lyrics/weeknd/blindinglights.html",
+            LyricsCatalogResolver.buildAzLyricsDirectUrl("The Weeknd", "Blinding Lights")
+        )
+        assertEquals(
+            "https://www.azlyrics.com/lyrics/beyonce/crazyinlove.html",
+            LyricsCatalogResolver.buildAzLyricsDirectUrl("Beyoncé", "Crazy in Love!")
+        )
+        assertEquals(
+            "https://www.azlyrics.com/lyrics/therapy/dontstopmenow.html",
+            LyricsCatalogResolver.buildAzLyricsDirectUrl("Therapy?", "Don't Stop Me Now")
+        )
+        assertNull(LyricsCatalogResolver.buildAzLyricsDirectUrl("Дмитрий Уткин", "Трек"))
+    }
+
+    @Test
+    fun `Unison JSON array, NetEase ar-dt fields, Musixmatch richsync, and cooldown routing work properly`() {
+        val unisonJson = """
+            {
+              "lyrics": [
+                { "time": 1200, "text": "Line alpha" },
+                { "time": 4200, "text": "Line beta" },
+                { "time": 7200, "text": "Line gamma" }
+              ]
+            }
+        """.trimIndent()
+        val unisonLines = LyricsCatalogResolver.parseUnisonTtml(unisonJson)
+        assertEquals(3, unisonLines.size)
+        assertEquals(4200L, unisonLines[1].timeMs)
+        assertEquals("Line beta", unisonLines[1].text)
+
+        val neteaseJson = """
+            {
+              "result": {
+                "songs": [
+                  {
+                    "id": 1407551413,
+                    "name": "Blinding Lights",
+                    "ar": [ { "name": "The Weeknd" } ],
+                    "dt": 200040
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+        val parsedSongs = LyricsCatalogResolver.parseNetEaseSearchSongs(neteaseJson)
+        assertEquals(1, parsedSongs.size)
+        assertEquals(1407551413L, parsedSongs[0].songId)
+        assertEquals("The Weeknd", parsedSongs[0].artist)
+        assertEquals(200, parsedSongs[0].durationSec)
+
+        val mxmJson = """
+            {
+              "message": {
+                "header": { "status_code": 200 },
+                "body": {
+                  "macro_calls": {
+                    "track.matcher.get": {
+                      "message": { "body": { "track": { "track_id": 1001, "artist_name": "The Weeknd", "track_name": "Blinding Lights", "track_length": 200 } } }
+                    },
+                    "track.richsync.get": {
+                      "message": {
+                        "body": {
+                          "richsync": {
+                            "richsync_body": "[{\"ts\":13.2,\"te\":16.0,\"l\":[{\"c\":\"I've \",\"o\":0.0},{\"c\":\"been \",\"o\":0.4},{\"c\":\"tryna \",\"o\":0.8},{\"c\":\"call\",\"o\":1.3}]},{\"ts\":17.0,\"te\":19.5,\"l\":[{\"c\":\"On \",\"o\":0.0},{\"c\":\"my \",\"o\":0.5},{\"c\":\"own\",\"o\":1.0}]},{\"ts\":20.5,\"te\":23.0,\"l\":[{\"c\":\"For \",\"o\":0.0},{\"c\":\"long\",\"o\":0.6}]}]"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+            """.trimIndent()
+        val plan = LyricsCatalogResolver.buildQueryPlan("The Weeknd", "Blinding Lights")
+        val mxmCand = LyricsCatalogResolver.parseMusixmatchMacroResponse(
+            mxmJson,
+            plan,
+            trackDurationSec = 200,
+            fallbackHyp = plan.hypotheses.first()
+        )
+        assertNotNull(mxmCand)
+        assertEquals(LyricsSyncMode.WORD_SYNCED, mxmCand!!.syncMode)
+        assertEquals(3, mxmCand.lines.size)
+        assertEquals("I've been tryna call", mxmCand.lines[0].text)
+        assertEquals(14_000L, mxmCand.lines[0].words[2].startMs)
+
+        assertEquals(NetworkCategory.LYRICSPLUS, HostCooldownGuard.resolveCategory("lyricsplus.binimum.org"))
+        assertEquals(NetworkCategory.BETTERLYRICS, HostCooldownGuard.resolveCategory("api.betterlyrics.org"))
+        assertEquals(NetworkCategory.BETTERLYRICS, HostCooldownGuard.resolveCategory("lyrics-api.boidu.dev"))
+        assertEquals(NetworkCategory.BETTERLYRICS, HostCooldownGuard.resolveCategory("lyrics-api.binimum.org"))
+        assertEquals(NetworkCategory.UNISON, HostCooldownGuard.resolveCategory("unison.betterlyrics.org"))
+        assertEquals(NetworkCategory.UNISON, HostCooldownGuard.resolveCategory("unison.boidu.dev"))
+    }
+}

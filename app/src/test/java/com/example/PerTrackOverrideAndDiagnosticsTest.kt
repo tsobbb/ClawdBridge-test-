@@ -257,10 +257,14 @@ class PerTrackOverrideAndDiagnosticsTest {
     }
 
     @Test
-    fun `ALL_REGISTERED_LYRICS_PROVIDERS lists all 9 expected providers and diagnostic classifier handles all statuses`() {
+    fun `ALL_REGISTERED_LYRICS_PROVIDERS lists all 11 expected providers and diagnostic classifier handles all statuses`() {
         val ids = ALL_REGISTERED_LYRICS_PROVIDERS.map { it.id }.toSet()
         assertEquals(
-            setOf("lrclib", "megalobiz", "kugou", "unison", "netease", "musixmatch", "azlyrics", "genius", "lyrics_ovh"),
+            setOf(
+                "lrclib", "lyricsplus", "betterlyrics", "unison",
+                "megalobiz", "kugou", "netease", "musixmatch",
+                "azlyrics", "genius", "lyrics_ovh"
+            ),
             ids
         )
 

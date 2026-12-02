@@ -24,9 +24,11 @@ data class LyricsProviderSpec(
 
 val ALL_REGISTERED_LYRICS_PROVIDERS: List<LyricsProviderSpec> = listOf(
     LyricsProviderSpec("lrclib", "LRCLIB", NetworkCategory.LRCLIB),
+    LyricsProviderSpec("lyricsplus", "LyricsPlus", NetworkCategory.LYRICSPLUS),
+    LyricsProviderSpec("betterlyrics", "BetterLyrics", NetworkCategory.BETTERLYRICS),
+    LyricsProviderSpec("unison", "Unison", NetworkCategory.UNISON),
     LyricsProviderSpec("megalobiz", "Megalobiz", NetworkCategory.MEGALOBIZ),
     LyricsProviderSpec("kugou", "KuGou", NetworkCategory.KUGOU),
-    LyricsProviderSpec("unison", "Unison (BetterLyrics)", NetworkCategory.UNISON),
     LyricsProviderSpec("netease", "NetEase", NetworkCategory.NETEASE),
     LyricsProviderSpec("musixmatch", "Musixmatch", NetworkCategory.MUSIXMATCH),
     LyricsProviderSpec("azlyrics", "AZLyrics", NetworkCategory.AZLYRICS),
