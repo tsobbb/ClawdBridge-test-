@@ -40,15 +40,36 @@ private data class NotificationArtExtract(
  */
 class MediaListenerService : NotificationListenerService() {
 
-    private companion object {
-        const val TAG = "MediaListenerService"
+    private data class RegisteredCallback(
+        val controller: MediaController,
+        val token: MediaSession.Token?,
+        val callback: MediaController.Callback
+    )
+
+    internal companion object {
+        private const val TAG = "MediaListenerService"
+
+        @Suppress("DEPRECATION")
+        internal fun playbackStatePriority(state: Int?): Int = when (state) {
+            PlaybackState.STATE_PLAYING -> 5
+            PlaybackState.STATE_BUFFERING,
+            PlaybackState.STATE_FAST_FORWARDING,
+            PlaybackState.STATE_REWINDING,
+            PlaybackState.STATE_SKIPPING_TO_NEXT,
+            PlaybackState.STATE_SKIPPING_TO_PREVIOUS,
+            PlaybackState.STATE_SKIPPING_TO_QUEUE_ITEM -> 4
+            PlaybackState.STATE_PAUSED -> 3
+            PlaybackState.STATE_CONNECTING -> 2
+            null -> 0
+            else -> 1
+        }
     }
 
     private val serviceScope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob())
     private var mediaSessionManager: MediaSessionManager? = null
     private var componentName: ComponentName? = null
     private val activeControllers = CopyOnWriteArrayList<MediaController>()
-    private val callbackMap = mutableMapOf<MediaController, MediaController.Callback>()
+    private val registeredCallbacks = mutableListOf<RegisteredCallback>()
 
     private val sessionsListener = MediaSessionManager.OnActiveSessionsChangedListener { controllers ->
         Log.d(TAG, "Active media sessions changed: ${controllers?.size ?: 0} controller(s)")
@@ -170,15 +191,23 @@ class MediaListenerService : NotificationListenerService() {
 
                 override fun onSessionDestroyed() {
                     Log.d(TAG, "Session destroyed for ${controller.packageName}")
-                    activeControllers.remove(controller)
-                    synchronized(callbackMap) {
-                        callbackMap.remove(controller)
+                    val targetToken = runCatching { controller.sessionToken }.getOrNull()
+                    activeControllers.removeAll { existing ->
+                        existing === controller ||
+                            (targetToken != null && runCatching { existing.sessionToken }.getOrNull() == targetToken)
+                    }
+                    synchronized(registeredCallbacks) {
+                        registeredCallbacks.removeAll { entry ->
+                            entry.controller === controller ||
+                                (targetToken != null && entry.token == targetToken)
+                        }
                     }
                     evaluateActiveSession()
                 }
             }
-            synchronized(callbackMap) {
-                callbackMap[controller] = callback
+            val token = runCatching { controller.sessionToken }.getOrNull()
+            synchronized(registeredCallbacks) {
+                registeredCallbacks += RegisteredCallback(controller, token, callback)
             }
             try {
                 controller.registerCallback(callback)
@@ -191,35 +220,26 @@ class MediaListenerService : NotificationListenerService() {
     }
 
     private fun evaluateActiveSession() {
-        var playingController: MediaController? = null
+        var bestController: MediaController? = null
+        var bestPriority = 0
 
         for (controller in activeControllers) {
             try {
                 AppFilterManager.recordSeenPackage(this, controller.packageName)
                 if (AppFilterManager.shouldIgnore(controller.packageName)) continue
-                val state = controller.playbackState
-                if (state != null && state.state == PlaybackState.STATE_PLAYING) {
-                    playingController = controller
-                    break
+                val state = controller.playbackState ?: continue
+                val priority = playbackStatePriority(state.state)
+                if (priority > bestPriority) {
+                    bestPriority = priority
+                    bestController = controller
+                    if (priority == 5) break
                 }
             } catch (ignored: Exception) {}
         }
 
-        if (playingController == null && activeControllers.isNotEmpty()) {
-            for (controller in activeControllers) {
-                try {
-                    if (AppFilterManager.shouldIgnore(controller.packageName)) continue
-                    if (controller.playbackState != null) {
-                        playingController = controller
-                        break
-                    }
-                } catch (ignored: Exception) {}
-            }
-        }
-
-        val notifArt = extractNotificationArtForController(playingController)
+        val notifArt = extractNotificationArtForController(bestController)
         MediaBridgeStateHolder.setActiveController(
-            controller = playingController,
+            controller = bestController,
             forcePush = true,
             notificationArtBitmap = notifArt.bitmap,
             notificationArtUri = notifArt.uriFallback,
@@ -298,13 +318,13 @@ class MediaListenerService : NotificationListenerService() {
     }
 
     private fun unregisterAllCallbacks() {
-        synchronized(callbackMap) {
-            for ((controller, callback) in callbackMap) {
+        synchronized(registeredCallbacks) {
+            for (entry in registeredCallbacks) {
                 try {
-                    controller.unregisterCallback(callback)
+                    entry.controller.unregisterCallback(entry.callback)
                 } catch (ignored: Exception) {}
             }
-            callbackMap.clear()
+            registeredCallbacks.clear()
         }
     }
 }

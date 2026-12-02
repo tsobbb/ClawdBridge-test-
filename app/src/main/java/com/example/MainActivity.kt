@@ -219,6 +219,8 @@ fun ClawdBridgeMainApp(openUpdateSheetTrigger: Int = 0) {
     val playerStyleConfig by MediaBridgeStateHolder.playerStyleConfig.collectAsStateWithLifecycle()
     val lyricsUiState by MediaBridgeStateHolder.lyricsUiState.collectAsStateWithLifecycle()
     val preferredLyricsProvider by MediaBridgeStateHolder.preferredLyricsProvider.collectAsStateWithLifecycle()
+    val hasCurrentTrackOverride by MediaBridgeStateHolder.hasCurrentTrackOverride.collectAsStateWithLifecycle()
+    val isPerTrackEditScope by MediaBridgeStateHolder.isPerTrackEditScope.collectAsStateWithLifecycle()
     val artworkDebugStatus by MediaBridgeStateHolder.artworkDebugStatus.collectAsStateWithLifecycle()
     val isDiagnosticsFpsEnabled by FpsMetricsTracker.isDiagnosticsSamplingEnabled.collectAsStateWithLifecycle()
     val isFpsOverlayEnabled by FpsMetricsTracker.isMiniOverlayEnabled.collectAsStateWithLifecycle()
@@ -448,19 +450,19 @@ fun ClawdBridgeMainApp(openUpdateSheetTrigger: Int = 0) {
                                     artworkBitmap = artworkBitmap,
                                     isServerRunning = isServerRunning,
                                     syncOffsetMs = syncOffsetMs,
-                                    onSyncOffsetChange = { MediaBridgeStateHolder.setSyncOffsetMs(it) },
+                                    onSyncOffsetChange = { MediaBridgeStateHolder.setSyncOffsetMs(it, forCurrentTrack = false) },
                                     artworkDebugStatus = artworkDebugStatus,
                                     backupTargetPath = BackupFileWriter.targetFilePath,
                                     isNotificationAccessGranted = isNotificationAccessGranted,
                                     isBatteryOptIgnored = isBatteryOptIgnored,
                                     dynamicBackgroundEnabled = dynamicBackgroundEnabled,
-                                    onToggleDynamicBackground = { MediaBridgeStateHolder.setDynamicBackgroundEnabled(it) },
+                                    onToggleDynamicBackground = { MediaBridgeStateHolder.setDynamicBackgroundEnabled(it, forCurrentTrack = false) },
                                     backgroundStyle = backgroundStyle,
-                                    onBackgroundStyleChange = { MediaBridgeStateHolder.setBackgroundStyle(it) },
+                                    onBackgroundStyleChange = { MediaBridgeStateHolder.setBackgroundStyle(it, forCurrentTrack = false) },
                                     backgroundVibrancy = backgroundVibrancy,
-                                    onBackgroundVibrancyChange = { MediaBridgeStateHolder.setBackgroundVibrancy(it) },
+                                    onBackgroundVibrancyChange = { MediaBridgeStateHolder.setBackgroundVibrancy(it, forCurrentTrack = false) },
                                     backgroundVibrancyFloat = backgroundVibrancyFloat,
-                                    onBackgroundVibrancyFloatChange = { MediaBridgeStateHolder.setBackgroundVibrancyFloat(it) },
+                                    onBackgroundVibrancyFloatChange = { MediaBridgeStateHolder.setBackgroundVibrancyFloat(it, forCurrentTrack = false) },
                                     autoResetSyncOffset = autoResetSyncOffset,
                                     onToggleAutoResetSyncOffset = { MediaBridgeStateHolder.setAutoResetSyncOffset(it) },
                                     onSliderDragChange = { isSliderDragging = it },
@@ -483,12 +485,16 @@ fun ClawdBridgeMainApp(openUpdateSheetTrigger: Int = 0) {
             artworkBitmap = artworkBitmap,
             livingPalette = livingPalette,
             styleConfig = playerStyleConfig,
+            backgroundStyle = backgroundStyle,
+            dynamicBackgroundEnabled = dynamicBackgroundEnabled,
             backgroundVibrancy = backgroundVibrancy,
             backgroundVibrancyFloat = backgroundVibrancyFloat,
             lyricsState = lyricsUiState,
             preferredLyricsProvider = preferredLyricsProvider,
             syncOffsetMs = syncOffsetMs,
             artworkDebugStatus = artworkDebugStatus,
+            hasCurrentTrackOverride = hasCurrentTrackOverride,
+            isPerTrackEditScope = isPerTrackEditScope,
             onDismiss = { isFullscreenPlayerOpen = false },
             onTogglePlayPause = { MediaBridgeStateHolder.togglePlayPause() },
             onSkipNext = { MediaBridgeStateHolder.skipToNext() },
@@ -496,9 +502,13 @@ fun ClawdBridgeMainApp(openUpdateSheetTrigger: Int = 0) {
             onSeekToRawMs = { rawMs -> MediaBridgeStateHolder.seekToPosition(rawMs) },
             onSeekByDelta = { deltaMs -> MediaBridgeStateHolder.seekByDelta(deltaMs) },
             onSyncOffsetChange = { offset -> MediaBridgeStateHolder.setSyncOffsetMs(offset) },
-            onUpdateStyle = { transform -> MediaBridgeStateHolder.updatePlayerStyle(transform) },
+            onUpdateStyle = { transform -> MediaBridgeStateHolder.updatePlayerStyle(transform = transform) },
+            onBackgroundStyleChange = { style -> MediaBridgeStateHolder.setBackgroundStyle(style) },
+            onToggleDynamicBackground = { enabled -> MediaBridgeStateHolder.setDynamicBackgroundEnabled(enabled) },
             onBackgroundVibrancyChange = { vibrancy -> MediaBridgeStateHolder.setBackgroundVibrancy(vibrancy) },
             onBackgroundVibrancyFloatChange = { vFloat -> MediaBridgeStateHolder.setBackgroundVibrancyFloat(vFloat) },
+            onTogglePerTrackEditScope = { perTrack -> MediaBridgeStateHolder.setPerTrackEditScope(perTrack) },
+            onResetTrackOverride = { MediaBridgeStateHolder.resetCurrentTrackOverride() },
             onRefreshLyrics = { providerId ->
                 MediaBridgeStateHolder.loadLyricsForCurrentTrack(
                     forceRefresh = true,

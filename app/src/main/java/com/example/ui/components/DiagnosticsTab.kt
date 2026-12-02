@@ -93,6 +93,9 @@ import com.example.diagnostics.FpsMetricsSnapshot
 import com.example.diagnostics.FpsMetricsTracker
 import com.example.filter.AppFilterManager
 import com.example.filter.DiscoveredMediaApp
+import com.example.lyrics.LyricsDiagnosticStatus
+import com.example.lyrics.LyricsProviderDiagnosticEntry
+import com.example.lyrics.LyricsProvidersDiagnosticReport
 import com.example.network.NetworkLogEntry
 import com.example.network.NetworkLogStore
 import com.example.server.LocalHttpServer
@@ -199,6 +202,9 @@ fun DiagnosticsTab(
     val isDiagnosticsFpsEnabled by FpsMetricsTracker.isDiagnosticsSamplingEnabled.collectAsStateWithLifecycle()
     val isMiniOverlayEnabled by FpsMetricsTracker.isMiniOverlayEnabled.collectAsStateWithLifecycle()
     val hasLastCrash by CrashReportManager.hasLastCrash.collectAsStateWithLifecycle()
+    val lyricsDiagnosticsRunning by MediaBridgeStateHolder.lyricsDiagnosticsRunning.collectAsStateWithLifecycle()
+    val lyricsDiagnosticsReport by MediaBridgeStateHolder.lyricsDiagnosticsReport.collectAsStateWithLifecycle()
+    val currentTrack by MediaBridgeStateHolder.playerUiState.collectAsStateWithLifecycle()
 
     LaunchedEffect(Unit) {
         CrashReportManager.refreshHasCrash(context)
@@ -246,6 +252,30 @@ fun DiagnosticsTab(
                 }
             },
             isTestingApi = isTestingApi
+        )
+
+        LyricsDiagnosticsCard(
+            livingPalette = livingPalette,
+            isRunning = lyricsDiagnosticsRunning,
+            report = lyricsDiagnosticsReport,
+            hasCurrentTrack = currentTrack.hasMedia && (currentTrack.artist.isNotBlank() || currentTrack.title.isNotBlank()),
+            currentArtist = currentTrack.artist,
+            currentTitle = currentTrack.title,
+            currentDurationMs = currentTrack.durationMs,
+            onRunDiagnostics = { artist, title, durationMs, ignoreCooldown ->
+                MediaBridgeStateHolder.runLyricsProvidersDiagnostics(
+                    artist = artist,
+                    title = title,
+                    trackDurationMs = durationMs,
+                    ignoreCooldown = ignoreCooldown
+                )
+            },
+            onCopySummary = { summaryText ->
+                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                clipboard.setPrimaryClip(ClipData.newPlainText("Clawd Bridge Lyrics Diagnostics", summaryText))
+                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                Toast.makeText(context, "Итог проверки скопирован", Toast.LENGTH_SHORT).show()
+            }
         )
 
         PerformanceFpsCard(
@@ -1004,6 +1034,417 @@ private fun HttpServerDiagnosticsCard(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun LyricsDiagnosticsCard(
+    livingPalette: LivingPaletteState,
+    isRunning: Boolean,
+    report: LyricsProvidersDiagnosticReport?,
+    hasCurrentTrack: Boolean,
+    currentArtist: String,
+    currentTitle: String,
+    currentDurationMs: Long,
+    onRunDiagnostics: (artist: String, title: String, durationMs: Long, ignoreCooldown: Boolean) -> Unit,
+    onCopySummary: (String) -> Unit
+) {
+    var artistInput by remember { mutableStateOf("The Weeknd") }
+    var titleInput by remember { mutableStateOf("Blinding Lights") }
+    var ignoreCooldown by remember { mutableStateOf(false) }
+
+    FrostedGlassCard(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("lyrics_diagnostics_card"),
+        containerColor = CardSurfaceDense,
+        cornerRadius = 24.dp
+    ) {
+        Column(
+            modifier = Modifier.padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Lyrics,
+                        contentDescription = null,
+                        tint = MintCta,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Column {
+                        Text(
+                            text = "Проверка источников лирики",
+                            style = MaterialTheme.typography.titleMedium.copy(
+                                fontWeight = FontWeight.SemiBold,
+                                color = TextPrimary
+                            )
+                        )
+                        Text(
+                            text = "Параллельный опрос всех 9 провайдеров (~5 с)",
+                            style = MaterialTheme.typography.bodySmall.copy(color = TextMuted)
+                        )
+                    }
+                }
+
+                if (report != null) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = NestedSurface,
+                        border = BorderStroke(0.5.dp, SpecularStroke)
+                    ) {
+                        Text(
+                            text = "${report.totalDurationMs} мс",
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
+                            style = MaterialTheme.typography.labelSmall.withTabularNumbers().copy(
+                                fontFamily = JetBrainsMonoFontFamily,
+                                color = MintCta,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        )
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                TextField(
+                    value = artistInput,
+                    onValueChange = { artistInput = it },
+                    label = {
+                        Text(
+                            text = "Исполнитель",
+                            style = MaterialTheme.typography.labelSmall.copy(color = TextMuted)
+                        )
+                    },
+                    singleLine = true,
+                    shape = RoundedCornerShape(16.dp),
+                    textStyle = MaterialTheme.typography.bodySmall.copy(color = TextPrimary),
+                    colors = TextFieldDefaults.colors(
+                        focusedContainerColor = NestedSurface,
+                        unfocusedContainerColor = NestedSurface,
+                        focusedIndicatorColor = Color.Transparent,
+                        unfocusedIndicatorColor = Color.Transparent
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("lyrics_diag_artist_input")
+                )
+
+                TextField(
+                    value = titleInput,
+                    onValueChange = { titleInput = it },
+                    label = {
+                        Text(
+                            text = "Название",
+                            style = MaterialTheme.typography.labelSmall.copy(color = TextMuted)
+                        )
+                    },
+                    singleLine = true,
+                    shape = RoundedCornerShape(16.dp),
+                    textStyle = MaterialTheme.typography.bodySmall.copy(color = TextPrimary),
+                    colors = TextFieldDefaults.colors(
+                        focusedContainerColor = NestedSurface,
+                        unfocusedContainerColor = NestedSurface,
+                        focusedIndicatorColor = Color.Transparent,
+                        unfocusedIndicatorColor = Color.Transparent
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("lyrics_diag_title_input")
+                )
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable { ignoreCooldown = !ignoreCooldown }
+                    .padding(vertical = 2.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                    Text(
+                        text = "Игнорировать паузы (cooldown)",
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            color = TextPrimary,
+                            fontWeight = FontWeight.Medium
+                        )
+                    )
+                    Text(
+                        text = "Покажет реальный ответ даже временно отключённых провайдеров",
+                        style = MaterialTheme.typography.bodySmall.copy(color = TextMuted)
+                    )
+                }
+                ExpressiveGlassSwitch(
+                    checked = ignoreCooldown,
+                    onCheckedChange = { ignoreCooldown = it },
+                    modifier = Modifier.testTag("lyrics_diag_ignore_cooldown_switch")
+                )
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                MintCtaButton(
+                    onClick = {
+                        val safeArtist = artistInput.trim().ifBlank { "The Weeknd" }
+                        val safeTitle = titleInput.trim().ifBlank { "Blinding Lights" }
+                        artistInput = safeArtist
+                        titleInput = safeTitle
+                        val duration = if (safeArtist.equals("The Weeknd", ignoreCase = true) &&
+                            safeTitle.equals("Blinding Lights", ignoreCase = true)
+                        ) 200_000L else 0L
+                        onRunDiagnostics(safeArtist, safeTitle, duration, ignoreCooldown)
+                    },
+                    enabled = !isRunning,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("run_lyrics_diagnostics_button")
+                ) {
+                    if (isRunning) {
+                        WaveLoadingDots(
+                            color = MintCtaContent,
+                            timeSecondsState = livingPalette.uiTimeSecondsState,
+                            modifier = Modifier.size(width = 22.dp, height = 14.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Идёт опрос источников...",
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Default.Refresh,
+                            contentDescription = null,
+                            modifier = Modifier.size(17.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Проверить все источники",
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                    }
+                }
+
+                if (hasCurrentTrack) {
+                    GraphiteGlassButton(
+                        onClick = {
+                            val a = currentArtist.trim()
+                            val t = currentTitle.trim()
+                            artistInput = a
+                            titleInput = t
+                            onRunDiagnostics(a, t, currentDurationMs, ignoreCooldown)
+                        },
+                        enabled = !isRunning,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("run_lyrics_diagnostics_current_track_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Album,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Текущий трек: ${currentTitle.ifBlank { currentArtist }}",
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+
+            if (isRunning) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = NestedSurface,
+                    border = BorderStroke(0.5.dp, SpecularStroke),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        WaveLoadingDots(
+                            color = MintCta,
+                            timeSecondsState = livingPalette.uiTimeSecondsState,
+                            modifier = Modifier.size(width = 24.dp, height = 14.dp)
+                        )
+                        Text(
+                            text = "Параллельно опрашиваем 9 источников (таймаут ~5 с на каждый)...",
+                            style = MaterialTheme.typography.bodySmall.copy(color = TextSecondary)
+                        )
+                    }
+                }
+            }
+
+            if (report != null) {
+                Text(
+                    text = "Проверено: ${report.artist.ifBlank { "—" }} — ${report.title.ifBlank { "—" }}",
+                    style = MaterialTheme.typography.labelSmall.copy(color = TextMuted),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = NestedSurface,
+                    border = BorderStroke(0.5.dp, SpecularStroke),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column {
+                        report.entries.forEachIndexed { idx, entry ->
+                            LyricsDiagnosticEntryRow(entry = entry)
+                            if (idx < report.entries.lastIndex) {
+                                HorizontalDivider(thickness = 0.5.dp, color = HairlineDivider)
+                            }
+                        }
+                    }
+                }
+
+                GraphiteGlassButton(
+                    onClick = { onCopySummary(report.formatSummaryText()) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("copy_lyrics_diagnostics_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.ContentCopy,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Скопировать итог проверки",
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun LyricsDiagnosticEntryRow(entry: LyricsProviderDiagnosticEntry) {
+    val badgeColor = when (entry.status) {
+        LyricsDiagnosticStatus.SYNCED -> SemanticEmerald
+        LyricsDiagnosticStatus.PLAIN -> MintCta
+        LyricsDiagnosticStatus.NOT_FOUND -> TextMuted
+        LyricsDiagnosticStatus.RATE_LIMITED -> SemanticAmber
+        LyricsDiagnosticStatus.BLOCKED,
+        LyricsDiagnosticStatus.DEAD_OR_MISSING,
+        LyricsDiagnosticStatus.NETWORK_ERROR -> SemanticCoral
+    }
+    val httpText = entry.httpCode?.takeIf { it > 0 }?.let { "HTTP $it" } ?: "HTTP —"
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                Text(
+                    text = entry.providerName,
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        color = TextPrimary,
+                        fontWeight = FontWeight.Medium
+                    ),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (entry.wasInCooldown) {
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = SemanticAmber.copy(alpha = 0.16f),
+                        border = BorderStroke(0.5.dp, SemanticAmber.copy(alpha = 0.35f))
+                    ) {
+                        Text(
+                            text = if (entry.cooldownUntilLabel != null) {
+                                "в паузе до ${entry.cooldownUntilLabel}"
+                            } else {
+                                "в паузе"
+                            },
+                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                            style = MaterialTheme.typography.labelSmall.withTabularNumbers().copy(
+                                fontFamily = JetBrainsMonoFontFamily,
+                                color = SemanticAmber
+                            )
+                        )
+                    }
+                }
+            }
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = SecondaryGlass
+                ) {
+                    Text(
+                        text = httpText,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        style = MaterialTheme.typography.labelSmall.withTabularNumbers().copy(
+                            fontFamily = JetBrainsMonoFontFamily,
+                            color = TextSecondary
+                        )
+                    )
+                }
+                Text(
+                    text = "${entry.latencyMs} мс",
+                    style = MaterialTheme.typography.labelSmall.withTabularNumbers().copy(
+                        fontFamily = JetBrainsMonoFontFamily,
+                        color = TextMuted
+                    )
+                )
+            }
+        }
+
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = badgeColor.copy(alpha = 0.16f),
+                border = BorderStroke(0.5.dp, badgeColor.copy(alpha = 0.38f))
+            ) {
+                Text(
+                    text = entry.statusDetail,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                    style = MaterialTheme.typography.labelSmall.withTabularNumbers().copy(
+                        color = badgeColor,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                )
             }
         }
     }

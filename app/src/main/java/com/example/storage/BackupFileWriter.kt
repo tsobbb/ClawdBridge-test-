@@ -13,10 +13,11 @@ import kotlinx.coroutines.launch
 import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Handles throttled, atomic backup writes to /sdcard/Download/ClaudePet/sync.json
- * strictly respecting flash-memory protection rules (append=false, size <= 200 bytes, throttle >= 2s).
+ * strictly respecting flash-memory protection rules (append=false, size <= 512 bytes, throttle >= 2s).
  */
 object BackupFileWriter {
 
@@ -25,7 +26,7 @@ object BackupFileWriter {
     private const val MAX_FILE_SIZE_BYTES = 512
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private var lastWriteTimestamp = 0L
+    private val lastWriteTimestamp = AtomicLong(0L)
     private val isWriting = AtomicBoolean(false)
 
     private val _lastWrittenTime = MutableStateFlow(0L)
@@ -47,7 +48,7 @@ object BackupFileWriter {
 
     fun scheduleWrite(data: NowPlayingData) {
         val now = System.currentTimeMillis()
-        if (now - lastWriteTimestamp < MIN_WRITE_INTERVAL_MS) {
+        if (now - lastWriteTimestamp.get() < MIN_WRITE_INTERVAL_MS) {
             // Throttled: do not write to protect flash memory wear
             return
         }
@@ -59,8 +60,9 @@ object BackupFileWriter {
         scope.launch {
             try {
                 performAtomicWrite(data)
-                lastWriteTimestamp = System.currentTimeMillis()
-                _lastWrittenTime.value = lastWriteTimestamp
+                val writtenAt = System.currentTimeMillis()
+                lastWriteTimestamp.set(writtenAt)
+                _lastWrittenTime.value = writtenAt
             } catch (e: Exception) {
                 Log.w(TAG, "Failed to write backup file: ${e.message}")
                 _backupStatus.value = "Error: ${e.message}"
@@ -72,12 +74,7 @@ object BackupFileWriter {
 
     private fun performAtomicWrite(data: NowPlayingData) {
         val jsonString = data.toBackupJsonString(MAX_FILE_SIZE_BYTES)
-        var jsonBytes = jsonString.toByteArray(Charsets.UTF_8)
-
-        // Strict limit: <= 200 bytes per ТЗ
-        if (jsonBytes.size > MAX_FILE_SIZE_BYTES) {
-            jsonBytes = jsonBytes.copyOf(MAX_FILE_SIZE_BYTES)
-        }
+        val jsonBytes = jsonString.toByteArray(Charsets.UTF_8)
 
         val targetFile = getTargetFile()
         val parentDir = targetFile.parentFile ?: return
@@ -87,20 +84,25 @@ object BackupFileWriter {
 
         // Atomic write via sync.tmp -> sync.json
         val tempFile = File(parentDir, "sync.tmp")
-        FileOutputStream(tempFile, false).use { output ->
-            output.write(jsonBytes)
-            output.flush()
-        }
+        try {
+            FileOutputStream(tempFile, false).use { output ->
+                output.write(jsonBytes)
+                output.flush()
+            }
 
-        // Rename tmp to target
-        if (tempFile.exists()) {
-            val renamed = tempFile.renameTo(targetFile)
-            if (!renamed) {
-                // Fallback replace
-                if (targetFile.exists()) {
-                    targetFile.delete()
+            // Rename tmp to target
+            if (tempFile.exists()) {
+                val renamed = tempFile.renameTo(targetFile)
+                if (!renamed) {
+                    if (targetFile.exists()) {
+                        targetFile.delete()
+                    }
+                    tempFile.renameTo(targetFile)
                 }
-                tempFile.renameTo(targetFile)
+            }
+        } finally {
+            if (tempFile.exists()) {
+                runCatching { tempFile.delete() }
             }
         }
 

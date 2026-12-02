@@ -56,34 +56,50 @@ data class NowPlayingData(
      * Excludes heavy/optional metadata so track + position always fits cleanly.
      */
     fun toBackupJsonString(maxBytes: Int = 512): String {
+        val idleJson = """{"has_media":false,"is_playing":false}"""
         if (!hasMedia || !isPlaying) {
-            return """{"has_media":false,"is_playing":false}"""
+            return idleJson
         }
-        val safePlayer = escapeJson(player.take(40))
         val formattedSec = String.format(Locale.US, "%.2f", positionSec)
 
-        fun buildCompact(a: String, t: String): String {
-            return """{"has_media":true,"player":"$safePlayer","artist":"$a","title":"$t","position_ms":$positionMs,"duration_ms":$durationMs,"position_sec":$formattedSec,"is_playing":true,"position_known":$positionKnown,"timestamp":$timestamp}"""
+        fun buildCompact(p: String, a: String, t: String): String {
+            return """{"has_media":true,"player":"$p","artist":"$a","title":"$t","position_ms":$positionMs,"duration_ms":$durationMs,"position_sec":$formattedSec,"is_playing":true,"position_known":$positionKnown,"timestamp":$timestamp}"""
         }
 
-        var str = buildCompact(escapeJson(artist), escapeJson(title))
+        var playerLen = player.length.coerceAtMost(40)
+        var titleLen = title.length
+        var artistLen = artist.length
+        var str = buildCompact(
+            escapeJson(player.take(playerLen)),
+            escapeJson(artist.take(artistLen)),
+            escapeJson(title.take(titleLen))
+        )
         var bytes = str.toByteArray(Charsets.UTF_8)
         if (bytes.size <= maxBytes) return str
 
-        var titleLen = title.length
-        var artistLen = artist.length
-        while (bytes.size > maxBytes && (titleLen > 5 || artistLen > 5)) {
-            if (titleLen > artistLen) {
-                titleLen = (titleLen - 4).coerceAtLeast(5)
-            } else {
-                artistLen = (artistLen - 4).coerceAtLeast(5)
+        while (bytes.size > maxBytes && (titleLen > 0 || artistLen > 0 || playerLen > 0)) {
+            when {
+                titleLen >= artistLen && titleLen > 0 -> titleLen = (titleLen - 4).coerceAtLeast(0)
+                artistLen > 0 -> artistLen = (artistLen - 4).coerceAtLeast(0)
+                else -> playerLen = (playerLen - 4).coerceAtLeast(0)
             }
-            val safeT = escapeJson(title.take(titleLen))
-            val safeA = escapeJson(artist.take(artistLen))
-            str = buildCompact(safeA, safeT)
+            str = buildCompact(
+                escapeJson(player.take(playerLen)),
+                escapeJson(artist.take(artistLen)),
+                escapeJson(title.take(titleLen))
+            )
             bytes = str.toByteArray(Charsets.UTF_8)
         }
-        return str
+        if (bytes.size <= maxBytes) return str
+
+        val compactNoNames = """{"has_media":true,"position_ms":$positionMs,"duration_ms":$durationMs,"is_playing":true,"timestamp":$timestamp}"""
+        if (compactNoNames.toByteArray(Charsets.UTF_8).size <= maxBytes) return compactNoNames
+
+        val minimalPlaying = """{"has_media":true,"position_ms":$positionMs,"is_playing":true}"""
+        if (minimalPlaying.toByteArray(Charsets.UTF_8).size <= maxBytes) return minimalPlaying
+
+        val barePlaying = """{"has_media":true,"is_playing":true}"""
+        return if (barePlaying.toByteArray(Charsets.UTF_8).size <= maxBytes) barePlaying else idleJson
     }
 
     /**

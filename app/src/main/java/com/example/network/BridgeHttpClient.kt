@@ -35,9 +35,12 @@ object Ipv4FirstDns : Dns {
     }
 }
 
+internal object BypassCooldownTag
+
 private object NetworkDiagnosticsInterceptor : Interceptor {
     override fun intercept(chain: Interceptor.Chain): Response {
         val request = chain.request()
+        val bypassCooldown = request.tag(BypassCooldownTag::class.java) != null
         val url = request.url
         val host = url.host
         val pathWithQuery = buildString {
@@ -48,7 +51,7 @@ private object NetworkDiagnosticsInterceptor : Interceptor {
         }
         val category = HostCooldownGuard.resolveCategory(host)
         val nowMs = System.currentTimeMillis()
-        val activeCooldown = HostCooldownGuard.checkCooldown(category.cooldownBucket, nowMs)
+        val activeCooldown = if (bypassCooldown) null else HostCooldownGuard.checkCooldown(category.cooldownBucket, nowMs)
         if (activeCooldown != null) {
             NetworkLogStore.record(
                 category = category,
@@ -167,7 +170,8 @@ object BridgeHttpClient {
         useCatalogClient: Boolean = true,
         headers: Map<String, String> = emptyMap(),
         maxRetries: Int = 1,
-        customCallTimeoutMs: Long? = null
+        customCallTimeoutMs: Long? = null,
+        ignoreCooldown: Boolean = false
     ): DetailedTextResult {
         val baseClient = if (useCatalogClient) catalogClient else githubClient
         val client = if (customCallTimeoutMs != null && customCallTimeoutMs > 0L) {
@@ -182,6 +186,9 @@ object BridgeHttpClient {
         for (attempt in 0 until attempts) {
             try {
                 val reqBuilder = Request.Builder().url(url).get()
+                if (ignoreCooldown) {
+                    reqBuilder.tag(BypassCooldownTag::class.java, BypassCooldownTag)
+                }
                 headers.forEach { (k, v) -> reqBuilder.header(k, v) }
                 client.newCall(reqBuilder.build()).execute().use { response ->
                     val code = response.code
@@ -242,7 +249,8 @@ object BridgeHttpClient {
         jsonBody: String,
         useCatalogClient: Boolean = true,
         headers: Map<String, String> = emptyMap(),
-        customCallTimeoutMs: Long? = null
+        customCallTimeoutMs: Long? = null,
+        ignoreCooldown: Boolean = false
     ): DetailedTextResult {
         val baseClient = if (useCatalogClient) catalogClient else githubClient
         val client = if (customCallTimeoutMs != null && customCallTimeoutMs > 0L) {
@@ -255,6 +263,9 @@ object BridgeHttpClient {
         return try {
             val body = jsonBody.toRequestBody("application/json; charset=utf-8".toMediaType())
             val reqBuilder = Request.Builder().url(url).post(body)
+            if (ignoreCooldown) {
+                reqBuilder.tag(BypassCooldownTag::class.java, BypassCooldownTag)
+            }
             headers.forEach { (k, v) -> reqBuilder.header(k, v) }
             client.newCall(reqBuilder.build()).execute().use { response ->
                 val code = response.code

@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.content.FileProvider
 import com.example.network.BridgeHttpClient
+import com.example.util.GitHubStorageSupport
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -102,17 +103,9 @@ object PluginDownloader {
             .apply()
     }
 
-    fun getSavedToken(context: Context): String {
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        return prefs.getString(KEY_GITHUB_TOKEN, "") ?: ""
-    }
+    fun getSavedToken(context: Context): String = GitHubStorageSupport.getSavedToken(context)
 
-    fun saveToken(context: Context, token: String) {
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putString(KEY_GITHUB_TOKEN, token.trim())
-            .apply()
-    }
+    fun saveToken(context: Context, token: String) = GitHubStorageSupport.saveToken(context, token)
 
     fun getConvertPyToPlugin(context: Context): Boolean {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -614,12 +607,6 @@ object PluginDownloader {
         }
     }
 
-    internal fun sanitizeFileName(rawName: String): String {
-        val baseName = rawName.substringAfterLast('/').substringAfterLast('\\')
-        val cleaned = baseName
-            .replace("..", "_")
-            .replace(Regex("""[/:*?"<>|]"""), "_")
-            .trim()
-        return cleaned.ifEmpty { "clawd_plugin.plugin" }
-    }
+    internal fun sanitizeFileName(rawName: String): String =
+        GitHubStorageSupport.sanitizeFileName(rawName)
 }

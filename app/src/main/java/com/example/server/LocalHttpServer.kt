@@ -3,6 +3,7 @@ package com.example.server
 import android.util.Log
 import com.example.lyrics.LyricsCatalogResolver
 import com.example.state.MediaBridgeStateHolder
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -10,6 +11,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import java.io.BufferedReader
+import java.io.IOException
 import java.io.InputStreamReader
 import java.io.OutputStream
 import java.net.InetAddress
@@ -17,7 +19,11 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.URLDecoder
 import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -31,11 +37,14 @@ object LocalHttpServer {
     private const val TAG = "LocalHttpServer"
     const val PORT = 44444
     const val HOST = "127.0.0.1"
+    private const val MAX_CLIENT_THREADS = 24
+    private const val MAX_HEADER_LINES = 128
 
     private val isRunningFlag = AtomicBoolean(false)
     private var serverSocket: ServerSocket? = null
     private var serverThread: Thread? = null
     private var clientExecutor: ExecutorService? = null
+    private val workerCounter = AtomicInteger(0)
 
     private val _isRunning = MutableStateFlow(false)
     val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
@@ -47,19 +56,54 @@ object LocalHttpServer {
     private val _activeSseClients = MutableStateFlow(0)
     val activeSseClients: StateFlow<Int> = _activeSseClients.asStateFlow()
 
+    private fun logD(msg: String) {
+        try { Log.d(TAG, msg) } catch (_: Throwable) {}
+    }
+
+    private fun logI(msg: String) {
+        try { Log.i(TAG, msg) } catch (_: Throwable) {}
+    }
+
+    private fun logW(msg: String) {
+        try { Log.w(TAG, msg) } catch (_: Throwable) {}
+    }
+
+    private fun logE(msg: String, t: Throwable? = null) {
+        try { Log.e(TAG, msg, t) } catch (_: Throwable) {}
+    }
+
     @Synchronized
     fun start() {
+        startOnPort(PORT)
+    }
+
+    @Synchronized
+    internal fun startOnPort(port: Int): Int {
         if (isRunningFlag.get()) {
-            Log.d(TAG, "Server already running on $HOST:$PORT")
-            return
+            val activePort = serverSocket?.localPort ?: port
+            logD("Server already running on $HOST:$activePort")
+            return activePort
         }
 
-        try {
+        return try {
             val bindAddress = InetAddress.getByName(HOST)
-            serverSocket = ServerSocket(PORT, 50, bindAddress).apply {
+            val boundSocket = ServerSocket(port, 50, bindAddress).apply {
                 reuseAddress = true
             }
-            clientExecutor = Executors.newCachedThreadPool()
+            serverSocket = boundSocket
+            val threadFactory = ThreadFactory { runnable ->
+                Thread(runnable, "ClawdBridgeHttpWorker-${workerCounter.incrementAndGet()}").apply {
+                    isDaemon = true
+                }
+            }
+            clientExecutor = ThreadPoolExecutor(
+                2,
+                MAX_CLIENT_THREADS,
+                60L,
+                TimeUnit.SECONDS,
+                SynchronousQueue(),
+                threadFactory
+            )
             isRunningFlag.set(true)
             _isRunning.value = true
             _lastError.value = null
@@ -68,12 +112,14 @@ object LocalHttpServer {
                 isDaemon = true
                 start()
             }
-            Log.i(TAG, "Clawd Bridge HTTP/SSE daemon started on http://$HOST:$PORT")
+            logI("Clawd Bridge HTTP/SSE daemon started on http://$HOST:${boundSocket.localPort}")
+            boundSocket.localPort
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to start HTTP server: ${e.message}", e)
+            logE("Failed to start HTTP server: ${e.message}", e)
             _lastError.value = e.message
             isRunningFlag.set(false)
             _isRunning.value = false
+            -1
         }
     }
 
@@ -91,7 +137,7 @@ object LocalHttpServer {
         clientExecutor = null
         sseClientCounter.set(0)
         _activeSseClients.value = 0
-        Log.i(TAG, "Clawd Bridge HTTP/SSE daemon stopped")
+        logI("Clawd Bridge HTTP/SSE daemon stopped")
     }
 
     private fun runServerLoop() {
@@ -100,18 +146,46 @@ object LocalHttpServer {
                 val clientSocket = serverSocket?.accept() ?: break
                 val exec = clientExecutor
                 if (exec != null && !exec.isShutdown) {
-                    exec.execute { handleClientConnection(clientSocket) }
+                    try {
+                        exec.execute { handleClientConnection(clientSocket) }
+                    } catch (_: RejectedExecutionException) {
+                        sendServiceUnavailableAndClose(clientSocket)
+                    }
                 } else {
-                    handleClientConnection(clientSocket)
+                    sendServiceUnavailableAndClose(clientSocket)
                 }
             } catch (e: Exception) {
                 if (!isRunningFlag.get()) {
                     break
                 }
-                Log.w(TAG, "Exception in client accept loop: ${e.message}")
+                logW("Exception in client accept loop: ${e.message}")
             }
         }
         _isRunning.value = false
+    }
+
+    private fun sendServiceUnavailableAndClose(socket: Socket) {
+        try {
+            socket.soTimeout = 1000
+            val body = """{"error":"Service Unavailable"}""".toByteArray(Charsets.UTF_8)
+            val header = StringBuilder()
+                .append("HTTP/1.1 503 Service Unavailable\r\n")
+                .append("Content-Type: application/json; charset=utf-8\r\n")
+                .append("Content-Length: ").append(body.size).append("\r\n")
+                .append("Connection: close\r\n")
+                .append("Access-Control-Allow-Origin: *\r\n")
+                .append("\r\n")
+            socket.getOutputStream().apply {
+                write(header.toString().toByteArray(Charsets.US_ASCII))
+                write(body)
+                flush()
+            }
+        } catch (_: Exception) {
+        } finally {
+            try {
+                socket.close()
+            } catch (_: Exception) {}
+        }
     }
 
     private const val SSE_PLAYING_SYNC_MS = 2000L
@@ -131,8 +205,10 @@ object LocalHttpServer {
             val path = rawPath.substringBefore("?")
             val query = rawPath.substringAfter("?", "")
 
+            var headerLines = 0
             var line: String? = input.readLine()
-            while (!line.isNullOrEmpty()) {
+            while (!line.isNullOrEmpty() && headerLines < MAX_HEADER_LINES) {
+                headerLines++
                 line = input.readLine()
             }
 
@@ -145,7 +221,7 @@ object LocalHttpServer {
                 else -> sendNotFoundResponse(output, path)
             }
         } catch (e: Exception) {
-            Log.w(TAG, "Error handling client request: ${e.message}")
+            logW("Error handling client request: ${e.message}")
         } finally {
             try {
                 socket.close()
@@ -318,17 +394,25 @@ object LocalHttpServer {
             }
 
             runBlocking {
+                val scope = this
                 val collectorJob = launch(kotlinx.coroutines.Dispatchers.IO) {
-                    MediaBridgeStateHolder.stateEvents.collect { eventData ->
-                        if (!isRunningFlag.get() || socket.isClosed) return@collect
-                        val payload = if (eventData.hasMedia && eventData.isPlaying) {
-                            MediaBridgeStateHolder.getCurrentSnapshot()
-                        } else {
-                            eventData
+                    try {
+                        MediaBridgeStateHolder.stateEvents.collect { eventData ->
+                            if (!isRunningFlag.get() || socket.isClosed) {
+                                scope.cancel()
+                                return@collect
+                            }
+                            val payload = if (eventData.hasMedia && eventData.isPlaying) {
+                                MediaBridgeStateHolder.getCurrentSnapshot()
+                            } else {
+                                eventData
+                            }
+                            synchronized(writeLock) {
+                                writeSseEvent(output, "now_playing", payload.toJsonString())
+                            }
                         }
-                        synchronized(writeLock) {
-                            writeSseEvent(output, "now_playing", payload.toJsonString())
-                        }
+                    } catch (_: IOException) {
+                        scope.cancel()
                     }
                 }
                 try {

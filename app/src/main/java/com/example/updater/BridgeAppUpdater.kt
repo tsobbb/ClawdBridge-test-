@@ -24,7 +24,7 @@ import com.example.network.GitHubRateLimitStatus
 import com.example.network.HostCooldownGuard
 import com.example.network.NetworkCategory
 import com.example.network.NetworkLogStore
-import com.example.plugin.PluginDownloader
+import com.example.util.GitHubStorageSupport
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -162,7 +162,7 @@ object BridgeAppUpdater {
                 _state.value = BridgeUpdateState.Checking
             }
             try {
-                val token = PluginDownloader.getSavedToken(appCtx)
+                val token = GitHubStorageSupport.getSavedToken(appCtx)
                 val localFingerprint = readLocalApkFingerprint(appCtx)
                 val lastInstalledSha = prefs.getString(KEY_INSTALLED_SHA, null)
                 val lastInstalledVerCode = prefs.getInt(KEY_INSTALLED_VER_CODE, -1)
@@ -273,7 +273,7 @@ object BridgeAppUpdater {
                         downloadedBytes = 0L,
                         totalBytes = release.sizeBytes
                     )
-                    val token = PluginDownloader.getSavedToken(appCtx)
+                    val token = GitHubStorageSupport.getSavedToken(appCtx)
                     downloadApkFile(appCtx, release, token) { progress, downloaded, total ->
                         _state.value = BridgeUpdateState.Downloading(
                             release = release,
@@ -847,7 +847,7 @@ object BridgeAppUpdater {
 
     internal fun findValidCachedApkInDir(dir: File, release: RemoteApkRelease): File? {
         if (!dir.exists() || !dir.isDirectory) return null
-        val safeName = PluginDownloader.sanitizeFileName(release.apkName.ifBlank { DEFAULT_APK_NAME })
+        val safeName = GitHubStorageSupport.sanitizeFileName(release.apkName.ifBlank { DEFAULT_APK_NAME }, DEFAULT_APK_NAME)
         val candidate = File(dir, safeName)
         if (!candidate.exists() || !candidate.isFile || candidate.length() < 100_000L) return null
         if (release.sizeBytes > 0L && candidate.length() != release.sizeBytes) return null
@@ -883,7 +883,7 @@ object BridgeAppUpdater {
         val dir = File(context.cacheDir, UPDATES_SUBDIR).apply {
             if (!exists()) mkdirs()
         }
-        val safeName = PluginDownloader.sanitizeFileName(release.apkName.ifBlank { DEFAULT_APK_NAME })
+        val safeName = GitHubStorageSupport.sanitizeFileName(release.apkName.ifBlank { DEFAULT_APK_NAME }, DEFAULT_APK_NAME)
         val partFile = File(dir, "$safeName.part")
         val targetFile = File(dir, safeName)
         dir.listFiles()?.forEach { existing ->

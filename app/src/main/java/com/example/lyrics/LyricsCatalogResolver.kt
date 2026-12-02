@@ -746,22 +746,153 @@ object LyricsCatalogResolver {
         )
     }
 
+    fun diagnoseAllProviders(
+        rawArtist: String = "The Weeknd",
+        rawTitle: String = "Blinding Lights",
+        trackDurationMs: Long = 200_000L,
+        ignoreCooldown: Boolean = false,
+        perProviderTimeoutMs: Long = 5_000L
+    ): LyricsProvidersDiagnosticReport {
+        val effectiveArtist = rawArtist.trim().ifBlank { "The Weeknd" }
+        val effectiveTitle = rawTitle.trim().ifBlank { "Blinding Lights" }
+        val effectiveDurationMs = if (trackDurationMs > 0L) trackDurationMs else 200_000L
+        val trackDurationSec = (effectiveDurationMs / 1000L).toInt().coerceAtLeast(0)
+        val plan = buildQueryPlan(effectiveArtist, effectiveTitle)
+        val startedAtMs = System.currentTimeMillis()
+        val totalStartNs = System.nanoTime()
+
+        val providers = ALL_REGISTERED_LYRICS_PROVIDERS
+        val pool = Executors.newFixedThreadPool(providers.size.coerceIn(1, 9))
+        val entries = try {
+            val futures = providers.map { spec ->
+                spec to pool.submit(Callable {
+                    runSingleProviderDiagnostic(
+                        spec = spec,
+                        plan = plan,
+                        trackDurationSec = trackDurationSec,
+                        ignoreCooldown = ignoreCooldown
+                    )
+                })
+            }
+            futures.map { (spec, future) ->
+                try {
+                    future.get(perProviderTimeoutMs, TimeUnit.MILLISECONDS)
+                } catch (_: Throwable) {
+                    val activeCd = HostCooldownGuard.checkCooldown(spec.category.cooldownBucket)
+                    LyricsProviderDiagnosticEntry(
+                        providerId = spec.id,
+                        providerName = spec.displayName,
+                        status = LyricsDiagnosticStatus.NETWORK_ERROR,
+                        statusDetail = "Ошибка сети / Таймаут (>${perProviderTimeoutMs / 1000L} с)",
+                        httpCode = null,
+                        latencyMs = perProviderTimeoutMs,
+                        syncedLinesCount = 0,
+                        wasInCooldown = activeCd != null,
+                        cooldownUntilLabel = activeCd?.let { NetworkLogStore.formatTimestampHHmm(it.untilMs) }
+                    )
+                }
+            }
+        } finally {
+            pool.shutdownNow()
+        }
+
+        val totalDurationMs = ((System.nanoTime() - totalStartNs) / 1_000_000L).coerceAtLeast(0L)
+        return LyricsProvidersDiagnosticReport(
+            artist = effectiveArtist,
+            title = effectiveTitle,
+            ignoreCooldown = ignoreCooldown,
+            checkedAtMs = startedAtMs,
+            totalDurationMs = totalDurationMs,
+            entries = entries
+        )
+    }
+
+    private fun runSingleProviderDiagnostic(
+        spec: LyricsProviderSpec,
+        plan: LyricsQueryPlan,
+        trackDurationSec: Int,
+        ignoreCooldown: Boolean
+    ): LyricsProviderDiagnosticEntry {
+        val activeCd = HostCooldownGuard.checkCooldown(spec.category.cooldownBucket)
+        val wasInCooldown = activeCd != null
+        val cooldownUntilLabel = activeCd?.let { NetworkLogStore.formatTimestampHHmm(it.untilMs) }
+
+        if (activeCd != null && !ignoreCooldown) {
+            val status = when (activeCd.reasonCode) {
+                429 -> LyricsDiagnosticStatus.RATE_LIMITED
+                403 -> LyricsDiagnosticStatus.BLOCKED
+                else -> LyricsDiagnosticStatus.NETWORK_ERROR
+            }
+            val codeLabel = if (activeCd.reasonCode > 0) "HTTP ${activeCd.reasonCode}" else "Сеть"
+            val detail = "Пауза ($codeLabel до $cooldownUntilLabel)"
+            return LyricsProviderDiagnosticEntry(
+                providerId = spec.id,
+                providerName = spec.displayName,
+                status = status,
+                statusDetail = detail,
+                httpCode = activeCd.reasonCode.takeIf { it > 0 },
+                latencyMs = 0L,
+                syncedLinesCount = 0,
+                wasInCooldown = true,
+                cooldownUntilLabel = cooldownUntilLabel
+            )
+        }
+
+        val statuses = Collections.synchronizedMap(LinkedHashMap<String, String>())
+        val trace = DiagnosticProbeTrace()
+        val startNs = System.nanoTime()
+        val candidates = try {
+            runSingleProvider(
+                providerKey = spec.id,
+                plan = plan,
+                trackDurationSec = trackDurationSec,
+                statuses = statuses,
+                ignoreCooldown = ignoreCooldown,
+                probeTrace = trace
+            )
+        } catch (t: Throwable) {
+            trace.networkErrorLabel = t.javaClass.simpleName
+            emptyList()
+        }
+        val latencyMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L)
+        val classified = classifyLyricsDiagnosticOutcome(
+            candidates = candidates,
+            httpCodes = trace.snapshotHttpCodes(),
+            hadBlockSignal = trace.hadBlockSignal,
+            hadTimeout = trace.hadTimeout,
+            networkErrorLabel = trace.networkErrorLabel
+        )
+        return LyricsProviderDiagnosticEntry(
+            providerId = spec.id,
+            providerName = spec.displayName,
+            status = classified.status,
+            statusDetail = classified.statusDetail,
+            httpCode = classified.httpCode,
+            latencyMs = latencyMs,
+            syncedLinesCount = classified.syncedLinesCount,
+            wasInCooldown = wasInCooldown,
+            cooldownUntilLabel = cooldownUntilLabel
+        )
+    }
+
     private fun runSingleProvider(
         providerKey: String,
         plan: LyricsQueryPlan,
         trackDurationSec: Int,
-        statuses: MutableMap<String, String>
+        statuses: MutableMap<String, String>,
+        ignoreCooldown: Boolean = false,
+        probeTrace: DiagnosticProbeTrace? = null
     ): List<LyricsCandidate> {
         return when (providerKey) {
-            "lrclib" -> fetchLrcLibCandidates(plan, trackDurationSec, statuses)
-            "netease" -> fetchNetEaseCandidates(plan, trackDurationSec, statuses)
-            "kugou" -> fetchKuGouCandidates(plan, trackDurationSec, statuses)
-            "megalobiz" -> fetchMegalobizCandidates(plan, trackDurationSec, statuses)
-            "unison" -> fetchUnisonCandidates(plan, trackDurationSec, statuses)
-            "genius" -> fetchGeniusCandidates(plan, trackDurationSec, statuses)
-            "musixmatch" -> fetchMusixmatchCandidates(plan, trackDurationSec, statuses)
-            "azlyrics" -> fetchAzLyricsCandidates(plan, trackDurationSec, statuses)
-            "lyrics_ovh" -> fetchLyricsOvhCandidates(plan, trackDurationSec, statuses)
+            "lrclib" -> fetchLrcLibCandidates(plan, trackDurationSec, statuses, ignoreCooldown, probeTrace)
+            "netease" -> fetchNetEaseCandidates(plan, trackDurationSec, statuses, ignoreCooldown, probeTrace)
+            "kugou" -> fetchKuGouCandidates(plan, trackDurationSec, statuses, ignoreCooldown, probeTrace)
+            "megalobiz" -> fetchMegalobizCandidates(plan, trackDurationSec, statuses, ignoreCooldown, probeTrace)
+            "unison" -> fetchUnisonCandidates(plan, trackDurationSec, statuses, ignoreCooldown, probeTrace)
+            "genius" -> fetchGeniusCandidates(plan, trackDurationSec, statuses, ignoreCooldown, probeTrace)
+            "musixmatch" -> fetchMusixmatchCandidates(plan, trackDurationSec, statuses, ignoreCooldown, probeTrace)
+            "azlyrics" -> fetchAzLyricsCandidates(plan, trackDurationSec, statuses, ignoreCooldown, probeTrace)
+            "lyrics_ovh" -> fetchLyricsOvhCandidates(plan, trackDurationSec, statuses, ignoreCooldown, probeTrace)
             else -> emptyList()
         }
     }
@@ -872,24 +1003,38 @@ object LyricsCatalogResolver {
     private fun fetchLrcLibCandidates(
         plan: LyricsQueryPlan,
         trackDurationSec: Int,
-        statuses: MutableMap<String, String>
+        statuses: MutableMap<String, String>,
+        ignoreCooldown: Boolean = false,
+        probeTrace: DiagnosticProbeTrace? = null
     ): List<LyricsCandidate> {
-        checkProviderCooldownStatus(NetworkCategory.LRCLIB)?.let {
-            statuses["LRCLIB"] = it
-            return emptyList()
+        if (!ignoreCooldown) {
+            checkProviderCooldownStatus(NetworkCategory.LRCLIB)?.let {
+                statuses["LRCLIB"] = it
+                return emptyList()
+            }
         }
         val headers = mapOf("User-Agent" to LRCLIB_USER_AGENT)
         val collected = mutableListOf<LyricsCandidate>()
         var lastNote = "200 (0 совп.)"
         var hasFoundSynced = false
+        val diagCap = probeTrace != null
+        val reqTimeout = if (diagCap) 4000L else null
 
         try {
             // Step A: Try /api/get first on top hypotheses (fast exact hit)
-            for (hyp in plan.hypotheses.take(4)) {
+            for (hyp in plan.hypotheses.take(if (diagCap) 1 else 4)) {
                 if (hyp.artist.isBlank() || hyp.title.isBlank()) continue
                 val durParam = if (trackDurationSec > 0) "&duration=$trackDurationSec" else ""
                 val getUrl = "https://lrclib.net/api/get?artist_name=${urlEncode(hyp.artist)}&track_name=${urlEncode(hyp.title)}$durParam"
-                val res = BridgeHttpClient.getTextDetailed(getUrl, useCatalogClient = true, headers = headers, maxRetries = 0)
+                val res = BridgeHttpClient.getTextDetailed(
+                    url = getUrl,
+                    useCatalogClient = true,
+                    headers = headers,
+                    maxRetries = 0,
+                    customCallTimeoutMs = reqTimeout,
+                    ignoreCooldown = ignoreCooldown
+                )
+                probeTrace?.recordResult(res.httpCode, res.errorLabel)
                 if (res.isCooldown || res.httpCode == 403 || res.httpCode == 429) {
                     statuses["LRCLIB"] = res.errorLabel ?: "HTTP ${res.httpCode}"
                     return collected
@@ -910,18 +1055,28 @@ object LyricsCatalogResolver {
 
             // Step B: ALWAYS run /api/search if /api/get yielded no synced LRC (or 404)
             if (!hasFoundSynced) {
-                for (hyp in plan.hypotheses.take(5)) {
+                for (hyp in plan.hypotheses.take(if (diagCap) 1 else 5)) {
                     if (hyp.title.isBlank()) continue
                     val searchUrls = buildList {
                         if (hyp.artist.isNotBlank()) {
                             add("https://lrclib.net/api/search?track_name=${urlEncode(hyp.title)}&artist_name=${urlEncode(hyp.artist)}")
-                            add("https://lrclib.net/api/search?q=${urlEncode("${hyp.artist} ${hyp.title}")}")
+                            if (!diagCap) {
+                                add("https://lrclib.net/api/search?q=${urlEncode("${hyp.artist} ${hyp.title}")}")
+                            }
                         } else {
                             add("https://lrclib.net/api/search?q=${urlEncode(hyp.title)}")
                         }
                     }
                     for (url in searchUrls) {
-                        val res = BridgeHttpClient.getTextDetailed(url, useCatalogClient = true, headers = headers, maxRetries = 0)
+                        val res = BridgeHttpClient.getTextDetailed(
+                            url = url,
+                            useCatalogClient = true,
+                            headers = headers,
+                            maxRetries = 0,
+                            customCallTimeoutMs = reqTimeout,
+                            ignoreCooldown = ignoreCooldown
+                        )
+                        probeTrace?.recordResult(res.httpCode, res.errorLabel)
                         if (res.isCooldown || res.httpCode == 403 || res.httpCode == 429) {
                             statuses["LRCLIB"] = res.errorLabel ?: "HTTP ${res.httpCode}"
                             return collected
@@ -946,13 +1101,20 @@ object LyricsCatalogResolver {
             }
 
             // Pure-Title server-side fallback strictly filtered locally by evaluateCandidateMetadata & ±15s
-            if (collected.isEmpty() && plan.cleanTitle.isNotBlank()) {
+            if (!diagCap && collected.isEmpty() && plan.cleanTitle.isNotBlank()) {
                 val pureUrls = listOf(
                     "https://lrclib.net/api/search?track_name=${urlEncode(plan.cleanTitle)}",
                     "https://lrclib.net/api/search?q=${urlEncode(plan.cleanTitle)}"
                 )
                 for (url in pureUrls) {
-                    val res = BridgeHttpClient.getTextDetailed(url, useCatalogClient = true, headers = headers, maxRetries = 0)
+                    val res = BridgeHttpClient.getTextDetailed(
+                        url = url,
+                        useCatalogClient = true,
+                        headers = headers,
+                        maxRetries = 0,
+                        ignoreCooldown = ignoreCooldown
+                    )
+                    probeTrace?.recordResult(res.httpCode, res.errorLabel)
                     if (res.isCooldown || res.httpCode == 403 || res.httpCode == 429) {
                         statuses["LRCLIB"] = res.errorLabel ?: "HTTP ${res.httpCode}"
                         return collected
@@ -975,6 +1137,7 @@ object LyricsCatalogResolver {
             }
         } catch (t: Throwable) {
             lastNote = t.javaClass.simpleName
+            probeTrace?.networkErrorLabel = lastNote
         }
 
         val syncedCount = collected.count { it.synced }
@@ -1035,11 +1198,15 @@ object LyricsCatalogResolver {
     private fun fetchNetEaseCandidates(
         plan: LyricsQueryPlan,
         trackDurationSec: Int,
-        statuses: MutableMap<String, String>
+        statuses: MutableMap<String, String>,
+        ignoreCooldown: Boolean = false,
+        probeTrace: DiagnosticProbeTrace? = null
     ): List<LyricsCandidate> {
-        checkProviderCooldownStatus(NetworkCategory.NETEASE)?.let {
-            statuses["NetEase"] = it
-            return emptyList()
+        if (!ignoreCooldown) {
+            checkProviderCooldownStatus(NetworkCategory.NETEASE)?.let {
+                statuses["NetEase"] = it
+                return emptyList()
+            }
         }
         val headers = mapOf(
             "User-Agent" to BridgeHttpClient.BROWSER_USER_AGENT,
@@ -1047,6 +1214,7 @@ object LyricsCatalogResolver {
         )
         val collected = mutableListOf<LyricsCandidate>()
         var lastNote = "200 (0 совп.)"
+        val diagCap = probeTrace != null
 
         class PreScoredSong(
             val songId: Long,
@@ -1060,7 +1228,7 @@ object LyricsCatalogResolver {
         val seenIds = hashSetOf<Long>()
 
         try {
-            for (hyp in plan.hypotheses.take(4)) {
+            for (hyp in plan.hypotheses.take(if (diagCap) 1 else 4)) {
                 val query = "${hyp.artist} ${hyp.title}".trim()
                 if (query.isBlank()) continue
                 val res = BridgeHttpClient.getTextDetailed(
@@ -1068,8 +1236,10 @@ object LyricsCatalogResolver {
                     useCatalogClient = true,
                     headers = headers,
                     maxRetries = 0,
-                    customCallTimeoutMs = 5500L
+                    customCallTimeoutMs = if (diagCap) 4000L else 5500L,
+                    ignoreCooldown = ignoreCooldown
                 )
+                probeTrace?.recordResult(res.httpCode, res.errorLabel)
                 if (res.isCooldown || res.httpCode == 403 || res.httpCode == 429) {
                     statuses["NetEase"] = res.errorLabel ?: "HTTP ${res.httpCode}"
                     return emptyList()
@@ -1106,14 +1276,16 @@ object LyricsCatalogResolver {
                 }
             }
 
-            if (scoredSongs.isEmpty() && plan.cleanTitle.isNotBlank()) {
+            if (!diagCap && scoredSongs.isEmpty() && plan.cleanTitle.isNotBlank()) {
                 val res = BridgeHttpClient.getTextDetailed(
                     url = "https://music.163.com/api/search/get/web?s=${urlEncode(plan.cleanTitle)}&type=1&offset=0&total=true&limit=10",
                     useCatalogClient = true,
                     headers = headers,
                     maxRetries = 0,
-                    customCallTimeoutMs = 5500L
+                    customCallTimeoutMs = 5500L,
+                    ignoreCooldown = ignoreCooldown
                 )
+                probeTrace?.recordResult(res.httpCode, res.errorLabel)
                 val body = res.body
                 val songs = body?.let { runCatching { JSONObject(it).optJSONObject("result")?.optJSONArray("songs") }.getOrNull() }
                 if (songs != null) {
@@ -1144,8 +1316,8 @@ object LyricsCatalogResolver {
                 }
             }
 
-            // Fetch lyrics ONLY for top 2 scored songs
-            val topSongs = scoredSongs.sortedByDescending { it.eval.score }.take(2)
+            // Fetch lyrics ONLY for top 2 scored songs (or top 1 in diagnostic mode)
+            val topSongs = scoredSongs.sortedByDescending { it.eval.score }.take(if (diagCap) 1 else 2)
             for (song in topSongs) {
                 val lyricUrl = "https://music.163.com/api/song/lyric?id=${song.songId}&lv=1&kv=1&tv=-1&yv=1"
                 val lrcRes = BridgeHttpClient.getTextDetailed(
@@ -1153,8 +1325,10 @@ object LyricsCatalogResolver {
                     useCatalogClient = true,
                     headers = headers,
                     maxRetries = 0,
-                    customCallTimeoutMs = 5000L
+                    customCallTimeoutMs = if (diagCap) 3500L else 5000L,
+                    ignoreCooldown = ignoreCooldown
                 )
+                probeTrace?.recordResult(lrcRes.httpCode, lrcRes.errorLabel)
                 if (lrcRes.isCooldown || lrcRes.httpCode == 403 || lrcRes.httpCode == 429) {
                     statuses["NetEase"] = lrcRes.errorLabel ?: "HTTP ${lrcRes.httpCode}"
                     break
@@ -1236,15 +1410,20 @@ object LyricsCatalogResolver {
     private fun fetchKuGouCandidates(
         plan: LyricsQueryPlan,
         trackDurationSec: Int,
-        statuses: MutableMap<String, String>
+        statuses: MutableMap<String, String>,
+        ignoreCooldown: Boolean = false,
+        probeTrace: DiagnosticProbeTrace? = null
     ): List<LyricsCandidate> {
-        checkProviderCooldownStatus(NetworkCategory.KUGOU)?.let {
-            statuses["KuGou"] = it
-            return emptyList()
+        if (!ignoreCooldown) {
+            checkProviderCooldownStatus(NetworkCategory.KUGOU)?.let {
+                statuses["KuGou"] = it
+                return emptyList()
+            }
         }
         val headers = mapOf("User-Agent" to BridgeHttpClient.BROWSER_USER_AGENT)
         val collected = mutableListOf<LyricsCandidate>()
         var lastNote = "200 (0 совп.)"
+        val diagCap = probeTrace != null
 
         class KuGouPreMatch(
             val hash: String,
@@ -1258,7 +1437,7 @@ object LyricsCatalogResolver {
         val seenHashes = hashSetOf<String>()
 
         try {
-            for (hyp in plan.hypotheses.take(4)) {
+            for (hyp in plan.hypotheses.take(if (diagCap) 1 else 4)) {
                 val query = "${hyp.artist} ${hyp.title}".trim()
                 if (query.isBlank()) continue
                 val searchUrl = "https://mobileservice.kugou.com/api/v3/search/song?format=json&keyword=${urlEncode(query)}&page=1&pagesize=8&showtype=1"
@@ -1267,8 +1446,10 @@ object LyricsCatalogResolver {
                     useCatalogClient = true,
                     headers = headers,
                     maxRetries = 0,
-                    customCallTimeoutMs = 4500L
+                    customCallTimeoutMs = if (diagCap) 3500L else 4500L,
+                    ignoreCooldown = ignoreCooldown
                 )
+                probeTrace?.recordResult(res.httpCode, res.errorLabel)
                 if (res.isCooldown || res.httpCode == 403 || res.httpCode == 429) {
                     statuses["KuGou"] = res.errorLabel ?: "HTTP ${res.httpCode}"
                     return emptyList()
@@ -1298,15 +1479,17 @@ object LyricsCatalogResolver {
                 }
             }
 
-            if (preMatches.isEmpty() && plan.cleanTitle.isNotBlank()) {
+            if (!diagCap && preMatches.isEmpty() && plan.cleanTitle.isNotBlank()) {
                 val searchUrl = "https://mobileservice.kugou.com/api/v3/search/song?format=json&keyword=${urlEncode(plan.cleanTitle)}&page=1&pagesize=10&showtype=1"
                 val res = BridgeHttpClient.getTextDetailed(
                     url = searchUrl,
                     useCatalogClient = true,
                     headers = headers,
                     maxRetries = 0,
-                    customCallTimeoutMs = 4500L
+                    customCallTimeoutMs = 4500L,
+                    ignoreCooldown = ignoreCooldown
                 )
+                probeTrace?.recordResult(res.httpCode, res.errorLabel)
                 val infoArr = res.body?.let { runCatching { JSONObject(it).optJSONObject("data")?.optJSONArray("info") }.getOrNull() }
                 if (infoArr != null) {
                     for (i in 0 until infoArr.length().coerceAtMost(10)) {
@@ -1329,8 +1512,8 @@ object LyricsCatalogResolver {
                 }
             }
 
-            // Only query KuGou lyrics endpoint for top 2 filtered candidates
-            for (match in preMatches.sortedByDescending { it.eval.score }.take(2)) {
+            // Only query KuGou lyrics endpoint for top 2 filtered candidates (or top 1 in diagnostic mode)
+            for (match in preMatches.sortedByDescending { it.eval.score }.take(if (diagCap) 1 else 2)) {
                 val keyword = "${match.artist} - ${match.title}".trim(' ', '-')
                 val durMs = (match.durationSec.takeIf { it > 0 } ?: trackDurationSec) * 1000L
                 val lrcSearchUrl = "https://lyrics.kugou.com/search?ver=1&man=yes&client=pc&keyword=${urlEncode(keyword)}&duration=$durMs&hash=${urlEncode(match.hash)}"
@@ -1339,8 +1522,10 @@ object LyricsCatalogResolver {
                     useCatalogClient = true,
                     headers = headers,
                     maxRetries = 0,
-                    customCallTimeoutMs = 4000L
+                    customCallTimeoutMs = if (diagCap) 3000L else 4000L,
+                    ignoreCooldown = ignoreCooldown
                 )
+                probeTrace?.recordResult(lrcSearchRes.httpCode, lrcSearchRes.errorLabel)
                 if (lrcSearchRes.isCooldown) {
                     statuses["KuGou"] = lrcSearchRes.errorLabel ?: "Cooldown"
                     break
@@ -1358,8 +1543,10 @@ object LyricsCatalogResolver {
                     useCatalogClient = true,
                     headers = headers,
                     maxRetries = 0,
-                    customCallTimeoutMs = 4000L
+                    customCallTimeoutMs = if (diagCap) 3000L else 4000L,
+                    ignoreCooldown = ignoreCooldown
                 )
+                probeTrace?.recordResult(dlRes.httpCode, dlRes.errorLabel)
                 val dlBody = dlRes.body ?: continue
                 val base64Content = runCatching { JSONObject(dlBody).optString("content") }.getOrNull().orEmpty()
                 val decodedLrc = decodeKuGouBase64Lrc(base64Content) ?: continue
@@ -1385,6 +1572,7 @@ object LyricsCatalogResolver {
             }
         } catch (t: Throwable) {
             lastNote = t.javaClass.simpleName
+            probeTrace?.networkErrorLabel = lastNote
         }
 
         val syncedCount = collected.count { it.synced }
@@ -1408,15 +1596,20 @@ object LyricsCatalogResolver {
     private fun fetchMegalobizCandidates(
         plan: LyricsQueryPlan,
         trackDurationSec: Int,
-        statuses: MutableMap<String, String>
+        statuses: MutableMap<String, String>,
+        ignoreCooldown: Boolean = false,
+        probeTrace: DiagnosticProbeTrace? = null
     ): List<LyricsCandidate> {
-        checkProviderCooldownStatus(NetworkCategory.MEGALOBIZ)?.let {
-            statuses["Megalobiz"] = it
-            return emptyList()
+        if (!ignoreCooldown) {
+            checkProviderCooldownStatus(NetworkCategory.MEGALOBIZ)?.let {
+                statuses["Megalobiz"] = it
+                return emptyList()
+            }
         }
         val headers = mapOf("User-Agent" to BridgeHttpClient.BROWSER_USER_AGENT)
         val collected = mutableListOf<LyricsCandidate>()
         var lastNote = "200 (0 совп.)"
+        val diagCap = probeTrace != null
 
         class MegaPreMatch(
             val path: String,
@@ -1429,7 +1622,7 @@ object LyricsCatalogResolver {
         val seenPaths = hashSetOf<String>()
 
         try {
-            for (hyp in plan.hypotheses.take(3)) {
+            for (hyp in plan.hypotheses.take(if (diagCap) 1 else 3)) {
                 val query = "${hyp.artist} ${hyp.title}".trim()
                 if (query.isBlank()) continue
                 val res = BridgeHttpClient.getTextDetailed(
@@ -1437,8 +1630,10 @@ object LyricsCatalogResolver {
                     useCatalogClient = true,
                     headers = headers,
                     maxRetries = 0,
-                    customCallTimeoutMs = 4500L
+                    customCallTimeoutMs = if (diagCap) 3500L else 4500L,
+                    ignoreCooldown = ignoreCooldown
                 )
+                probeTrace?.recordResult(res.httpCode, res.errorLabel)
                 if (res.isCooldown || res.httpCode == 403 || res.httpCode == 429) {
                     statuses["Megalobiz"] = res.errorLabel ?: "HTTP ${res.httpCode}"
                     return emptyList()
@@ -1492,15 +1687,17 @@ object LyricsCatalogResolver {
                 if (preMatches.isNotEmpty()) break
             }
 
-            for (match in preMatches.sortedByDescending { it.eval.score }.take(2)) {
+            for (match in preMatches.sortedByDescending { it.eval.score }.take(if (diagCap) 1 else 2)) {
                 val detailUrl = if (match.path.startsWith("http")) match.path else "https://www.megalobiz.com${match.path}"
                 val detailRes = BridgeHttpClient.getTextDetailed(
                     url = detailUrl,
                     useCatalogClient = true,
                     headers = headers,
                     maxRetries = 0,
-                    customCallTimeoutMs = 4500L
+                    customCallTimeoutMs = if (diagCap) 3500L else 4500L,
+                    ignoreCooldown = ignoreCooldown
                 )
+                probeTrace?.recordResult(detailRes.httpCode, detailRes.errorLabel)
                 if (detailRes.isCooldown || detailRes.httpCode == 403 || detailRes.httpCode == 429) {
                     statuses["Megalobiz"] = detailRes.errorLabel ?: "HTTP ${detailRes.httpCode}"
                     break
@@ -1542,6 +1739,7 @@ object LyricsCatalogResolver {
             }
         } catch (t: Throwable) {
             lastNote = t.javaClass.simpleName
+            probeTrace?.networkErrorLabel = lastNote
         }
 
         val syncedCount = collected.count { it.synced }
@@ -1555,11 +1753,15 @@ object LyricsCatalogResolver {
     private fun fetchUnisonCandidates(
         plan: LyricsQueryPlan,
         trackDurationSec: Int,
-        statuses: MutableMap<String, String>
+        statuses: MutableMap<String, String>,
+        ignoreCooldown: Boolean = false,
+        probeTrace: DiagnosticProbeTrace? = null
     ): List<LyricsCandidate> {
-        checkProviderCooldownStatus(NetworkCategory.UNISON)?.let {
-            statuses["Unison (BetterLyrics)"] = it
-            return emptyList()
+        if (!ignoreCooldown) {
+            checkProviderCooldownStatus(NetworkCategory.UNISON)?.let {
+                statuses["Unison (BetterLyrics)"] = it
+                return emptyList()
+            }
         }
         val ytmHeaders = mapOf(
             "User-Agent" to BridgeHttpClient.BROWSER_USER_AGENT,
@@ -1569,6 +1771,7 @@ object LyricsCatalogResolver {
         val unisonHeaders = mapOf("User-Agent" to BridgeHttpClient.BROWSER_USER_AGENT)
         val collected = mutableListOf<LyricsCandidate>()
         var lastNote = "200 (0 совп.)"
+        val diagCap = probeTrace != null
 
         class UnisonPreMatch(
             val item: YtMusicTrackMatch,
@@ -1579,7 +1782,7 @@ object LyricsCatalogResolver {
         val seenVideoIds = hashSetOf<String>()
 
         try {
-            for (hyp in plan.hypotheses.take(3)) {
+            for (hyp in plan.hypotheses.take(if (diagCap) 1 else 3)) {
                 val query = "${hyp.artist} ${hyp.title}".trim()
                 if (query.isBlank()) continue
                 val payload = JSONObject().apply {
@@ -1600,8 +1803,10 @@ object LyricsCatalogResolver {
                     jsonBody = payload,
                     useCatalogClient = true,
                     headers = ytmHeaders,
-                    customCallTimeoutMs = 4500L
+                    customCallTimeoutMs = if (diagCap) 3500L else 4500L,
+                    ignoreCooldown = ignoreCooldown
                 )
+                probeTrace?.recordResult(searchRes.httpCode, searchRes.errorLabel)
                 if (searchRes.isCooldown || searchRes.httpCode == 403 || searchRes.httpCode == 429) {
                     statuses["Unison (BetterLyrics)"] = searchRes.errorLabel ?: "HTTP ${searchRes.httpCode}"
                     return emptyList()
@@ -1626,14 +1831,16 @@ object LyricsCatalogResolver {
                 if (preMatches.isNotEmpty()) break
             }
 
-            for (match in preMatches.sortedByDescending { it.eval.score }.take(2)) {
+            for (match in preMatches.sortedByDescending { it.eval.score }.take(if (diagCap) 1 else 2)) {
                 val lyricsRes = BridgeHttpClient.getTextDetailed(
                     url = "https://unison.betterlyrics.org/api/v1/lyrics?videoId=${urlEncode(match.item.videoId)}",
                     useCatalogClient = true,
                     headers = unisonHeaders,
                     maxRetries = 0,
-                    customCallTimeoutMs = 4500L
+                    customCallTimeoutMs = if (diagCap) 3500L else 4500L,
+                    ignoreCooldown = ignoreCooldown
                 )
+                probeTrace?.recordResult(lyricsRes.httpCode, lyricsRes.errorLabel)
                 if (lyricsRes.isCooldown || lyricsRes.httpCode == 403 || lyricsRes.httpCode == 429) {
                     statuses["Unison (BetterLyrics)"] = lyricsRes.errorLabel ?: "HTTP ${lyricsRes.httpCode}"
                     break
@@ -1666,6 +1873,7 @@ object LyricsCatalogResolver {
             }
         } catch (t: Throwable) {
             lastNote = t.javaClass.simpleName
+            probeTrace?.networkErrorLabel = lastNote
         }
 
         val syncedCount = collected.count { it.synced }
@@ -1768,19 +1976,24 @@ object LyricsCatalogResolver {
     private fun fetchGeniusCandidates(
         plan: LyricsQueryPlan,
         trackDurationSec: Int,
-        statuses: MutableMap<String, String>
+        statuses: MutableMap<String, String>,
+        ignoreCooldown: Boolean = false,
+        probeTrace: DiagnosticProbeTrace? = null
     ): List<LyricsCandidate> {
-        checkProviderCooldownStatus(NetworkCategory.GENIUS)?.let {
-            statuses["Genius"] = it
-            return emptyList()
+        if (!ignoreCooldown) {
+            checkProviderCooldownStatus(NetworkCategory.GENIUS)?.let {
+                statuses["Genius"] = it
+                return emptyList()
+            }
         }
         val headers = mapOf("User-Agent" to BridgeHttpClient.BROWSER_USER_AGENT)
         val collected = mutableListOf<LyricsCandidate>()
         var lastNote = "200 (0 совп.)"
+        val diagCap = probeTrace != null
 
         try {
             val queriesToRun = buildList<String> {
-                for (hyp in plan.hypotheses.take(5)) {
+                for (hyp in plan.hypotheses.take(if (diagCap) 1 else 5)) {
                     val q = "${hyp.artist} ${hyp.title}".trim()
                     if (q.isNotBlank() && none { it.equals(q, ignoreCase = true) }) {
                         add(q)
@@ -1794,8 +2007,10 @@ object LyricsCatalogResolver {
                     useCatalogClient = true,
                     headers = headers,
                     maxRetries = 0,
-                    customCallTimeoutMs = 5500L
+                    customCallTimeoutMs = if (diagCap) 3500L else 5500L,
+                    ignoreCooldown = ignoreCooldown
                 )
+                probeTrace?.recordResult(res.httpCode, res.errorLabel)
                 if (res.isCooldown || res.httpCode == 403 || res.httpCode == 429) {
                     statuses["Genius"] = res.errorLabel ?: "HTTP ${res.httpCode}"
                     return true // stop immediately
@@ -1834,8 +2049,10 @@ object LyricsCatalogResolver {
                             useCatalogClient = true,
                             headers = headers,
                             maxRetries = 0,
-                            customCallTimeoutMs = 5500L
+                            customCallTimeoutMs = if (diagCap) 3500L else 5500L,
+                            ignoreCooldown = ignoreCooldown
                         )
+                        probeTrace?.recordResult(pageRes.httpCode, pageRes.errorLabel)
                         if (pageRes.isCooldown || pageRes.httpCode == 403 || pageRes.httpCode == 429) {
                             statuses["Genius"] = pageRes.errorLabel ?: "HTTP ${pageRes.httpCode}"
                             return true
@@ -1877,13 +2094,14 @@ object LyricsCatalogResolver {
             }
 
             // Pure-title Genius fallback if artist-prefixed queries returned 0 matches
-            if (!shouldStop && collected.isEmpty() && plan.cleanTitle.isNotBlank() &&
+            if (!diagCap && !shouldStop && collected.isEmpty() && plan.cleanTitle.isNotBlank() &&
                 queriesToRun.none { it.equals(plan.cleanTitle, ignoreCase = true) }
             ) {
                 searchGeniusQuery(plan.cleanTitle)
             }
         } catch (t: Throwable) {
             lastNote = t.javaClass.simpleName
+            probeTrace?.networkErrorLabel = lastNote
         }
         if (collected.isNotEmpty()) {
             statuses["Genius"] = "200 (${collected.size} plain)"
@@ -1905,11 +2123,15 @@ object LyricsCatalogResolver {
     private fun fetchAzLyricsCandidates(
         plan: LyricsQueryPlan,
         trackDurationSec: Int,
-        statuses: MutableMap<String, String>
+        statuses: MutableMap<String, String>,
+        ignoreCooldown: Boolean = false,
+        probeTrace: DiagnosticProbeTrace? = null
     ): List<LyricsCandidate> {
-        checkProviderCooldownStatus(NetworkCategory.AZLYRICS)?.let {
-            statuses["AZLyrics"] = it
-            return emptyList()
+        if (!ignoreCooldown) {
+            checkProviderCooldownStatus(NetworkCategory.AZLYRICS)?.let {
+                statuses["AZLyrics"] = it
+                return emptyList()
+            }
         }
         val headers = mapOf(
             "User-Agent" to BridgeHttpClient.BROWSER_USER_AGENT,
@@ -1917,9 +2139,10 @@ object LyricsCatalogResolver {
         )
         val collected = mutableListOf<LyricsCandidate>()
         var lastNote = "200 (0 совп.)"
+        val diagCap = probeTrace != null
 
         try {
-            for (hyp in plan.hypotheses.take(3)) {
+            for (hyp in plan.hypotheses.take(if (diagCap) 1 else 3)) {
                 val query = "${hyp.artist} ${hyp.title}".trim()
                 if (query.isBlank()) continue
                 val res = BridgeHttpClient.getTextDetailed(
@@ -1927,18 +2150,23 @@ object LyricsCatalogResolver {
                     useCatalogClient = true,
                     headers = headers,
                     maxRetries = 0,
-                    customCallTimeoutMs = 4500L
+                    customCallTimeoutMs = if (diagCap) 3500L else 4500L,
+                    ignoreCooldown = ignoreCooldown
                 )
+                probeTrace?.recordResult(res.httpCode, res.errorLabel)
                 if (res.isCooldown) {
                     statuses["AZLyrics"] = res.errorLabel ?: "Cooldown"
                     return emptyList()
                 }
                 if (isAzLyricsBlocked(res.httpCode, res.body)) {
-                    HostCooldownGuard.triggerCustomCooldown(
-                        category = NetworkCategory.AZLYRICS,
-                        reasonCode = if (res.httpCode > 0) res.httpCode else 403,
-                        durationMs = HostCooldownGuard.AZLYRICS_COOLDOWN_MS
-                    )
+                    probeTrace?.hadBlockSignal = true
+                    if (!ignoreCooldown) {
+                        HostCooldownGuard.triggerCustomCooldown(
+                            category = NetworkCategory.AZLYRICS,
+                            reasonCode = if (res.httpCode > 0) res.httpCode else 403,
+                            durationMs = HostCooldownGuard.AZLYRICS_COOLDOWN_MS
+                        )
+                    }
                     statuses["AZLyrics"] = "HTTP ${if (res.httpCode > 0) res.httpCode else 403}/CAPTCHA (пауза 10 мин)"
                     return emptyList()
                 }
@@ -1962,18 +2190,23 @@ object LyricsCatalogResolver {
                         useCatalogClient = true,
                         headers = headers,
                         maxRetries = 0,
-                        customCallTimeoutMs = 4500L
+                        customCallTimeoutMs = if (diagCap) 3500L else 4500L,
+                        ignoreCooldown = ignoreCooldown
                     )
+                    probeTrace?.recordResult(pageRes.httpCode, pageRes.errorLabel)
                     if (pageRes.isCooldown) {
                         statuses["AZLyrics"] = pageRes.errorLabel ?: "Cooldown"
                         return collected
                     }
                     if (isAzLyricsBlocked(pageRes.httpCode, pageRes.body)) {
-                        HostCooldownGuard.triggerCustomCooldown(
-                            category = NetworkCategory.AZLYRICS,
-                            reasonCode = if (pageRes.httpCode > 0) pageRes.httpCode else 403,
-                            durationMs = HostCooldownGuard.AZLYRICS_COOLDOWN_MS
-                        )
+                        probeTrace?.hadBlockSignal = true
+                        if (!ignoreCooldown) {
+                            HostCooldownGuard.triggerCustomCooldown(
+                                category = NetworkCategory.AZLYRICS,
+                                reasonCode = if (pageRes.httpCode > 0) pageRes.httpCode else 403,
+                                durationMs = HostCooldownGuard.AZLYRICS_COOLDOWN_MS
+                            )
+                        }
                         statuses["AZLyrics"] = "HTTP ${if (pageRes.httpCode > 0) pageRes.httpCode else 403}/CAPTCHA (пауза 10 мин)"
                         return collected
                     }
@@ -2004,6 +2237,7 @@ object LyricsCatalogResolver {
             }
         } catch (t: Throwable) {
             lastNote = t.javaClass.simpleName
+            probeTrace?.networkErrorLabel = lastNote
         }
 
         if (collected.isNotEmpty()) {
@@ -2017,11 +2251,15 @@ object LyricsCatalogResolver {
     private fun fetchMusixmatchCandidates(
         plan: LyricsQueryPlan,
         trackDurationSec: Int,
-        statuses: MutableMap<String, String>
+        statuses: MutableMap<String, String>,
+        ignoreCooldown: Boolean = false,
+        probeTrace: DiagnosticProbeTrace? = null
     ): List<LyricsCandidate> {
-        checkProviderCooldownStatus(NetworkCategory.MUSIXMATCH)?.let {
-            statuses["Musixmatch"] = it
-            return emptyList()
+        if (!ignoreCooldown) {
+            checkProviderCooldownStatus(NetworkCategory.MUSIXMATCH)?.let {
+                statuses["Musixmatch"] = it
+                return emptyList()
+            }
         }
         val headers = mapOf(
             "User-Agent" to BridgeHttpClient.BROWSER_USER_AGENT,
@@ -2029,9 +2267,10 @@ object LyricsCatalogResolver {
         )
         val collected = mutableListOf<LyricsCandidate>()
         var lastNote = "200 (0 совп.)"
+        val diagCap = probeTrace != null
 
         try {
-            for (hyp in plan.hypotheses.take(3)) {
+            for (hyp in plan.hypotheses.take(if (diagCap) 1 else 3)) {
                 val query = "${hyp.artist} ${hyp.title}".trim()
                 if (query.isBlank()) continue
                 val res = BridgeHttpClient.getTextDetailed(
@@ -2039,8 +2278,10 @@ object LyricsCatalogResolver {
                     useCatalogClient = true,
                     headers = headers,
                     maxRetries = 0,
-                    customCallTimeoutMs = 4500L
+                    customCallTimeoutMs = if (diagCap) 3500L else 4500L,
+                    ignoreCooldown = ignoreCooldown
                 )
+                probeTrace?.recordResult(res.httpCode, res.errorLabel)
                 if (res.isCooldown || res.httpCode == 403 || res.httpCode == 429) {
                     statuses["Musixmatch"] = res.errorLabel ?: "HTTP ${res.httpCode}"
                     return emptyList()
@@ -2066,8 +2307,10 @@ object LyricsCatalogResolver {
                         useCatalogClient = true,
                         headers = headers,
                         maxRetries = 0,
-                        customCallTimeoutMs = 4500L
+                        customCallTimeoutMs = if (diagCap) 3500L else 4500L,
+                        ignoreCooldown = ignoreCooldown
                     )
+                    probeTrace?.recordResult(pageRes.httpCode, pageRes.errorLabel)
                     if (pageRes.isCooldown || pageRes.httpCode == 403 || pageRes.httpCode == 429) {
                         statuses["Musixmatch"] = pageRes.errorLabel ?: "HTTP ${pageRes.httpCode}"
                         return collected
@@ -2099,6 +2342,7 @@ object LyricsCatalogResolver {
             }
         } catch (t: Throwable) {
             lastNote = t.javaClass.simpleName
+            probeTrace?.networkErrorLabel = lastNote
         }
 
         if (collected.isNotEmpty()) {
@@ -2112,15 +2356,20 @@ object LyricsCatalogResolver {
     private fun fetchLyricsOvhCandidates(
         plan: LyricsQueryPlan,
         trackDurationSec: Int,
-        statuses: MutableMap<String, String>
+        statuses: MutableMap<String, String>,
+        ignoreCooldown: Boolean = false,
+        probeTrace: DiagnosticProbeTrace? = null
     ): List<LyricsCandidate> {
-        checkProviderCooldownStatus(NetworkCategory.LYRICS_OVH)?.let {
-            statuses["Lyrics.ovh"] = it
-            return emptyList()
+        if (!ignoreCooldown) {
+            checkProviderCooldownStatus(NetworkCategory.LYRICS_OVH)?.let {
+                statuses["Lyrics.ovh"] = it
+                return emptyList()
+            }
         }
         var lastNote = "200 (0 совп.)"
+        val diagCap = probeTrace != null
         try {
-            for (hyp in plan.hypotheses.take(2)) {
+            for (hyp in plan.hypotheses.take(if (diagCap) 1 else 2)) {
                 if (hyp.artist.isBlank() || hyp.title.isBlank()) continue
                 // Require strict no-duration thresholds before hitting or accepting
                 val eval = evaluateCandidateMetadata(
@@ -2137,8 +2386,10 @@ object LyricsCatalogResolver {
                     url = "https://api.lyrics.ovh/v1/$a/$t",
                     useCatalogClient = true,
                     maxRetries = 0,
-                    customCallTimeoutMs = 3000L
+                    customCallTimeoutMs = 3000L,
+                    ignoreCooldown = ignoreCooldown
                 )
+                probeTrace?.recordResult(res.httpCode, res.errorLabel)
                 if (res.isCooldown || res.httpCode == 403 || res.httpCode == 429) {
                     statuses["Lyrics.ovh"] = res.errorLabel ?: "HTTP ${res.httpCode}"
                     return emptyList()
@@ -2171,6 +2422,7 @@ object LyricsCatalogResolver {
             }
         } catch (t: Throwable) {
             lastNote = t.javaClass.simpleName
+            probeTrace?.networkErrorLabel = lastNote
         }
         statuses["Lyrics.ovh"] = lastNote
         return emptyList()

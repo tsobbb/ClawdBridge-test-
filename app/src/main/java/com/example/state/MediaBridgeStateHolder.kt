@@ -9,6 +9,7 @@ import android.media.session.PlaybackState
 import android.os.SystemClock
 import com.example.lyrics.LyricsCandidate
 import com.example.lyrics.LyricsCatalogResolver
+import com.example.lyrics.LyricsProvidersDiagnosticReport
 import com.example.lyrics.LyricsResult
 import com.example.media.ArtworkCatalogResolver
 import com.example.media.ArtworkExtractor
@@ -297,6 +298,24 @@ object MediaBridgeStateHolder {
     private val _preferredLyricsProvider = MutableStateFlow("auto")
     val preferredLyricsProvider: StateFlow<String> = _preferredLyricsProvider.asStateFlow()
 
+    private val _lyricsDiagnosticsRunning = MutableStateFlow(false)
+    val lyricsDiagnosticsRunning: StateFlow<Boolean> = _lyricsDiagnosticsRunning.asStateFlow()
+
+    private val _lyricsDiagnosticsReport = MutableStateFlow<LyricsProvidersDiagnosticReport?>(null)
+    val lyricsDiagnosticsReport: StateFlow<LyricsProvidersDiagnosticReport?> = _lyricsDiagnosticsReport.asStateFlow()
+
+    private val _currentTrackId = MutableStateFlow<TrackId?>(null)
+    val currentTrackId: StateFlow<TrackId?> = _currentTrackId.asStateFlow()
+
+    private val _hasCurrentTrackOverride = MutableStateFlow(false)
+    val hasCurrentTrackOverride: StateFlow<Boolean> = _hasCurrentTrackOverride.asStateFlow()
+
+    private val _isPerTrackEditScope = MutableStateFlow(false)
+    val isPerTrackEditScope: StateFlow<Boolean> = _isPerTrackEditScope.asStateFlow()
+
+    @Volatile
+    private var currentTrackDisplayLabel: String = ""
+
     private var lyricsJob: Job? = null
     private var artworkCatalogJob: Job? = null
     private var hdUpgradeJob: Job? = null
@@ -402,6 +421,19 @@ object MediaBridgeStateHolder {
     const val MIN_SYNC_OFFSET_MS = -2000
     const val MAX_SYNC_OFFSET_MS = 2000
 
+    @Volatile
+    private var globalSyncOffsetMs: Int = 0
+    @Volatile
+    private var globalDynamicBackgroundEnabled: Boolean = true
+    @Volatile
+    private var globalBackgroundStyle: BackgroundStyle = BackgroundStyle.APPLE_MUSIC
+    @Volatile
+    private var globalBackgroundVibrancyFloat: Float = 0.55f
+    @Volatile
+    private var globalPlayerStyleConfig: PlayerStyleConfig = PlayerStyleConfig()
+    @Volatile
+    private var globalPreferredLyricsProvider: String = "auto"
+
     private val _syncOffsetMs = MutableStateFlow(0)
     val syncOffsetMs: StateFlow<Int> = _syncOffsetMs.asStateFlow()
 
@@ -455,51 +487,54 @@ object MediaBridgeStateHolder {
         if (appContext == null) {
             val ctx = context.applicationContext
             appContext = ctx
+            TrackOverrideStore.init(ctx)
             val sp = ctx.getSharedPreferences(PREFS_SYNC_NAME, Context.MODE_PRIVATE)
-            _syncOffsetMs.value = sp.getInt(KEY_SYNC_OFFSET_MS, 0)
+            globalSyncOffsetMs = sp.getInt(KEY_SYNC_OFFSET_MS, 0)
                 .coerceIn(MIN_SYNC_OFFSET_MS, MAX_SYNC_OFFSET_MS)
             _autoResetSyncOffset.value = sp.getBoolean(KEY_AUTO_RESET_SYNC_OFFSET, true)
-            _dynamicBackgroundEnabled.value = sp.getBoolean(KEY_DYNAMIC_BACKGROUND_ENABLED, true)
-            _backgroundStyle.value = BackgroundStyle.fromId(sp.getString(KEY_BACKGROUND_STYLE, null))
+            globalDynamicBackgroundEnabled = sp.getBoolean(KEY_DYNAMIC_BACKGROUND_ENABLED, true)
+            globalBackgroundStyle = BackgroundStyle.fromId(sp.getString(KEY_BACKGROUND_STYLE, null))
             val initialVibrancy = BackgroundVibrancy.fromId(sp.getString(KEY_BACKGROUND_VIBRANCY, null))
-            val initialVibrancyFloat = if (sp.contains(KEY_BACKGROUND_VIBRANCY_FLOAT)) {
+            globalBackgroundVibrancyFloat = if (sp.contains(KEY_BACKGROUND_VIBRANCY_FLOAT)) {
                 sp.getFloat(KEY_BACKGROUND_VIBRANCY_FLOAT, initialVibrancy.toFloatValue()).coerceIn(0f, 1f)
             } else {
                 initialVibrancy.toFloatValue()
             }
-            _backgroundVibrancyFloat.value = initialVibrancyFloat
-            _backgroundVibrancy.value = BackgroundVibrancy.fromFloat(initialVibrancyFloat)
-            _playerStyleConfig.value = readPlayerStyle(sp)
+            globalPlayerStyleConfig = readPlayerStyle(sp)
+            recomputeEffectiveTrackSettings()
 
             val listener = SharedPreferences.OnSharedPreferenceChangeListener { prefs, key ->
                 when (key) {
                     KEY_DYNAMIC_BACKGROUND_ENABLED -> {
-                        _dynamicBackgroundEnabled.value =
+                        globalDynamicBackgroundEnabled =
                             prefs.getBoolean(KEY_DYNAMIC_BACKGROUND_ENABLED, true)
+                        recomputeEffectiveTrackSettings()
                     }
                     KEY_SYNC_OFFSET_MS -> {
-                        _syncOffsetMs.value = prefs.getInt(KEY_SYNC_OFFSET_MS, 0)
+                        globalSyncOffsetMs = prefs.getInt(KEY_SYNC_OFFSET_MS, 0)
                             .coerceIn(MIN_SYNC_OFFSET_MS, MAX_SYNC_OFFSET_MS)
+                        recomputeEffectiveTrackSettings()
                     }
                     KEY_AUTO_RESET_SYNC_OFFSET -> {
                         _autoResetSyncOffset.value = prefs.getBoolean(KEY_AUTO_RESET_SYNC_OFFSET, true)
                     }
                     KEY_BACKGROUND_STYLE -> {
-                        _backgroundStyle.value = BackgroundStyle.fromId(
+                        globalBackgroundStyle = BackgroundStyle.fromId(
                             prefs.getString(KEY_BACKGROUND_STYLE, null)
                         )
+                        recomputeEffectiveTrackSettings()
                     }
                     KEY_BACKGROUND_VIBRANCY -> {
                         val v = BackgroundVibrancy.fromId(prefs.getString(KEY_BACKGROUND_VIBRANCY, null))
-                        _backgroundVibrancy.value = v
                         if (!prefs.contains(KEY_BACKGROUND_VIBRANCY_FLOAT)) {
-                            _backgroundVibrancyFloat.value = v.toFloatValue()
+                            globalBackgroundVibrancyFloat = v.toFloatValue()
                         }
+                        recomputeEffectiveTrackSettings()
                     }
                     KEY_BACKGROUND_VIBRANCY_FLOAT -> {
-                        val vf = prefs.getFloat(KEY_BACKGROUND_VIBRANCY_FLOAT, 0.55f).coerceIn(0f, 1f)
-                        _backgroundVibrancyFloat.value = vf
-                        _backgroundVibrancy.value = BackgroundVibrancy.fromFloat(vf)
+                        globalBackgroundVibrancyFloat =
+                            prefs.getFloat(KEY_BACKGROUND_VIBRANCY_FLOAT, 0.55f).coerceIn(0f, 1f)
+                        recomputeEffectiveTrackSettings()
                     }
                     KEY_PLAYER_COVER_STYLE,
                     KEY_PLAYER_TITLE_ALIGN,
@@ -521,7 +556,8 @@ object MediaBridgeStateHolder {
                     KEY_PLAYER_LYRICS_ADAPTIVE_CONTRAST,
                     KEY_PLAYER_LYRICS_READABILITY_GUARD,
                     KEY_PLAYER_LYRICS_DARK_THRESHOLD -> {
-                        _playerStyleConfig.value = readPlayerStyle(prefs)
+                        globalPlayerStyleConfig = readPlayerStyle(prefs)
+                        recomputeEffectiveTrackSettings()
                     }
                 }
             }
@@ -570,43 +606,136 @@ object MediaBridgeStateHolder {
         )
     }
 
-    fun setBackgroundStyle(style: BackgroundStyle) {
-        _backgroundStyle.value = style
-        appContext?.getSharedPreferences(PREFS_SYNC_NAME, Context.MODE_PRIVATE)
-            ?.edit()
-            ?.putString(KEY_BACKGROUND_STYLE, style.id)
-            ?.apply()
+    fun setPerTrackEditScope(perTrack: Boolean) {
+        _isPerTrackEditScope.value = perTrack && _currentTrackId.value != null
     }
 
-    fun setBackgroundVibrancy(vibrancy: BackgroundVibrancy) {
-        val f = vibrancy.toFloatValue()
-        _backgroundVibrancy.value = vibrancy
-        _backgroundVibrancyFloat.value = f
-        appContext?.getSharedPreferences(PREFS_SYNC_NAME, Context.MODE_PRIVATE)
-            ?.edit()
-            ?.putString(KEY_BACKGROUND_VIBRANCY, vibrancy.id)
-            ?.putFloat(KEY_BACKGROUND_VIBRANCY_FLOAT, f)
-            ?.apply()
+    fun runLyricsProvidersDiagnostics(
+        artist: String = "The Weeknd",
+        title: String = "Blinding Lights",
+        trackDurationMs: Long = 200_000L,
+        ignoreCooldown: Boolean = false
+    ) {
+        if (_lyricsDiagnosticsRunning.value) return
+        _lyricsDiagnosticsRunning.value = true
+        ioScope.launch {
+            try {
+                val report = LyricsCatalogResolver.diagnoseAllProviders(
+                    rawArtist = artist,
+                    rawTitle = title,
+                    trackDurationMs = trackDurationMs,
+                    ignoreCooldown = ignoreCooldown
+                )
+                _lyricsDiagnosticsReport.value = report
+            } finally {
+                _lyricsDiagnosticsRunning.value = false
+            }
+        }
     }
 
-    fun setBackgroundVibrancyFloat(value: Float) {
+    private fun recomputeEffectiveTrackSettings() {
+        val trackId = _currentTrackId.value
+        val override = TrackOverrideStore.get(trackId)
+        val hasPersonal = override != null && !override.isEffectivelyEmpty()
+        _hasCurrentTrackOverride.value = hasPersonal
+
+        val effBgStyle = override?.backgroundStyle ?: globalBackgroundStyle
+        val effDynBg = override?.dynamicBackgroundEnabled ?: globalDynamicBackgroundEnabled
+        val effVibFloat = (override?.backgroundVibrancyFloat ?: globalBackgroundVibrancyFloat).coerceIn(0f, 1f)
+        val effSync = (override?.syncOffsetMs ?: globalSyncOffsetMs).coerceIn(MIN_SYNC_OFFSET_MS, MAX_SYNC_OFFSET_MS)
+        val effProvider = override?.preferredLyricsProvider ?: globalPreferredLyricsProvider
+        val effPlayerStyle = override?.applyToPlayerStyleConfig(globalPlayerStyleConfig) ?: globalPlayerStyleConfig
+
+        _backgroundStyle.value = effBgStyle
+        _dynamicBackgroundEnabled.value = effDynBg
+        _backgroundVibrancyFloat.value = effVibFloat
+        _backgroundVibrancy.value = BackgroundVibrancy.fromFloat(effVibFloat)
+        _syncOffsetMs.value = effSync
+        _preferredLyricsProvider.value = effProvider
+        _playerStyleConfig.value = effPlayerStyle
+    }
+
+    fun resetCurrentTrackOverride() {
+        val trackId = _currentTrackId.value ?: return
+        val prevOffset = _syncOffsetMs.value
+        val prevProvider = _preferredLyricsProvider.value
+        val hadSelectedCand = TrackOverrideStore.get(trackId)?.selectedCandidateKey != null
+        TrackOverrideStore.remove(trackId)
+        val track = _playerUiState.value.takeIf { it.hasMedia } ?: _liveState.value.takeIf { it.hasMedia }
+        if (track != null && hadSelectedCand) {
+            LyricsCatalogResolver.clearManualOverride(track.artist, track.title)
+        }
+        recomputeEffectiveTrackSettings()
+        if (_syncOffsetMs.value != prevOffset) {
+            syncSnapshot(forcePush = true, forcePositionSync = true)
+        }
+        if (track != null && (_preferredLyricsProvider.value != prevProvider || hadSelectedCand)) {
+            loadLyricsForCurrentTrack(
+                forceRefresh = false,
+                preferredProvider = null,
+                isAutomatic = true
+            )
+        }
+    }
+
+    fun setBackgroundStyle(style: BackgroundStyle, forCurrentTrack: Boolean = _isPerTrackEditScope.value) {
+        val trackId = _currentTrackId.value
+        if (forCurrentTrack && trackId != null) {
+            TrackOverrideStore.update(trackId, currentTrackDisplayLabel) {
+                it.copy(backgroundStyle = style)
+            }
+        } else {
+            globalBackgroundStyle = style
+            if (trackId != null && TrackOverrideStore.get(trackId)?.backgroundStyle != null) {
+                TrackOverrideStore.update(trackId, currentTrackDisplayLabel) {
+                    it.copy(backgroundStyle = null)
+                }
+            }
+            appContext?.getSharedPreferences(PREFS_SYNC_NAME, Context.MODE_PRIVATE)
+                ?.edit()
+                ?.putString(KEY_BACKGROUND_STYLE, style.id)
+                ?.apply()
+        }
+        recomputeEffectiveTrackSettings()
+    }
+
+    fun setBackgroundVibrancy(vibrancy: BackgroundVibrancy, forCurrentTrack: Boolean = _isPerTrackEditScope.value) {
+        setBackgroundVibrancyFloat(vibrancy.toFloatValue(), forCurrentTrack = forCurrentTrack)
+    }
+
+    fun setBackgroundVibrancyFloat(value: Float, forCurrentTrack: Boolean = _isPerTrackEditScope.value) {
         val clamped = value.coerceIn(0f, 1f)
         val nearest = BackgroundVibrancy.fromFloat(clamped)
-        _backgroundVibrancyFloat.value = clamped
-        _backgroundVibrancy.value = nearest
-        appContext?.getSharedPreferences(PREFS_SYNC_NAME, Context.MODE_PRIVATE)
-            ?.edit()
-            ?.putFloat(KEY_BACKGROUND_VIBRANCY_FLOAT, clamped)
-            ?.putString(KEY_BACKGROUND_VIBRANCY, nearest.id)
-            ?.apply()
+        val trackId = _currentTrackId.value
+        if (forCurrentTrack && trackId != null) {
+            TrackOverrideStore.update(trackId, currentTrackDisplayLabel) {
+                it.copy(backgroundVibrancyFloat = clamped)
+            }
+        } else {
+            globalBackgroundVibrancyFloat = clamped
+            if (trackId != null && TrackOverrideStore.get(trackId)?.backgroundVibrancyFloat != null) {
+                TrackOverrideStore.update(trackId, currentTrackDisplayLabel) {
+                    it.copy(backgroundVibrancyFloat = null)
+                }
+            }
+            appContext?.getSharedPreferences(PREFS_SYNC_NAME, Context.MODE_PRIVATE)
+                ?.edit()
+                ?.putFloat(KEY_BACKGROUND_VIBRANCY_FLOAT, clamped)
+                ?.putString(KEY_BACKGROUND_VIBRANCY, nearest.id)
+                ?.apply()
+        }
+        recomputeEffectiveTrackSettings()
     }
 
-    fun updatePlayerStyle(transform: (PlayerStyleConfig) -> PlayerStyleConfig) {
-        val prev = _playerStyleConfig.value
-        val rawNext = transform(prev)
+    fun updatePlayerStyle(
+        forCurrentTrack: Boolean = _isPerTrackEditScope.value,
+        transform: (PlayerStyleConfig) -> PlayerStyleConfig
+    ) {
+        val prevEffective = _playerStyleConfig.value
+        val rawNext = transform(prevEffective)
         val syncedGuard = when {
-            rawNext.lyricsReadabilityGuard != prev.lyricsReadabilityGuard -> rawNext.lyricsReadabilityGuard
-            rawNext.lyricsAdaptiveContrastEnabled != prev.lyricsAdaptiveContrastEnabled -> {
+            rawNext.lyricsReadabilityGuard != prevEffective.lyricsReadabilityGuard -> rawNext.lyricsReadabilityGuard
+            rawNext.lyricsAdaptiveContrastEnabled != prevEffective.lyricsAdaptiveContrastEnabled -> {
                 if (rawNext.lyricsAdaptiveContrastEnabled) LyricsReadabilityGuard.AUTO else LyricsReadabilityGuard.OFF
             }
             else -> rawNext.lyricsReadabilityGuard
@@ -623,34 +752,94 @@ object MediaBridgeStateHolder {
             lyricsAdaptiveContrastEnabled = syncedAdaptive,
             lyricsDarkTextThreshold = rawNext.lyricsDarkTextThreshold.coerceIn(0.15f, 0.85f)
         )
-        _playerStyleConfig.value = next
+
+        val trackId = _currentTrackId.value
+        if (forCurrentTrack && trackId != null) {
+            TrackOverrideStore.update(trackId, currentTrackDisplayLabel) { existing ->
+                existing.withPlayerStyleDiff(prevEffective, next)
+            }
+            recomputeEffectiveTrackSettings()
+            return
+        }
+
+        val updatedGlobal = globalPlayerStyleConfig.let { g ->
+            g.copy(
+                coverStyle = if (next.coverStyle != prevEffective.coverStyle) next.coverStyle else g.coverStyle,
+                titleAlignment = if (next.titleAlignment != prevEffective.titleAlignment) next.titleAlignment else g.titleAlignment,
+                swipeCoverToSkip = if (next.swipeCoverToSkip != prevEffective.swipeCoverToSkip) next.swipeCoverToSkip else g.swipeCoverToSkip,
+                wavySeekbarEnabled = if (next.wavySeekbarEnabled != prevEffective.wavySeekbarEnabled) next.wavySeekbarEnabled else g.wavySeekbarEnabled,
+                backgroundMode = if (next.backgroundMode != prevEffective.backgroundMode) next.backgroundMode else g.backgroundMode,
+                accentSource = if (next.accentSource != prevEffective.accentSource) next.accentSource else g.accentSource,
+                lyricsGlowLevel = if (next.lyricsGlowLevel != prevEffective.lyricsGlowLevel) next.lyricsGlowLevel else g.lyricsGlowLevel,
+                lyricsBlurLevel = if (next.lyricsBlurLevel != prevEffective.lyricsBlurLevel) next.lyricsBlurLevel else g.lyricsBlurLevel,
+                lyricsAnimationStyle = if (next.lyricsAnimationStyle != prevEffective.lyricsAnimationStyle) next.lyricsAnimationStyle else g.lyricsAnimationStyle,
+                lyricsTextAlign = if (next.lyricsTextAlign != prevEffective.lyricsTextAlign) next.lyricsTextAlign else g.lyricsTextAlign,
+                lyricsTextSize = if (next.lyricsTextSize != prevEffective.lyricsTextSize) next.lyricsTextSize else g.lyricsTextSize,
+                motionArtEnabled = if (next.motionArtEnabled != prevEffective.motionArtEnabled) next.motionArtEnabled else g.motionArtEnabled,
+                lyricsColorMode = if (next.lyricsColorMode != prevEffective.lyricsColorMode) next.lyricsColorMode else g.lyricsColorMode,
+                lyricsCoverAccentTone = if (next.lyricsCoverAccentTone != prevEffective.lyricsCoverAccentTone) next.lyricsCoverAccentTone else g.lyricsCoverAccentTone,
+                lyricsCustomColorsHex = if (next.lyricsCustomColorsHex != prevEffective.lyricsCustomColorsHex) next.lyricsCustomColorsHex else g.lyricsCustomColorsHex,
+                lyricsGradientShimmerEnabled = if (next.lyricsGradientShimmerEnabled != prevEffective.lyricsGradientShimmerEnabled) next.lyricsGradientShimmerEnabled else g.lyricsGradientShimmerEnabled,
+                lyricsGradientSpeed = if (next.lyricsGradientSpeed != prevEffective.lyricsGradientSpeed) next.lyricsGradientSpeed else g.lyricsGradientSpeed,
+                lyricsAdaptiveContrastEnabled = if (next.lyricsAdaptiveContrastEnabled != prevEffective.lyricsAdaptiveContrastEnabled) next.lyricsAdaptiveContrastEnabled else g.lyricsAdaptiveContrastEnabled,
+                lyricsReadabilityGuard = if (next.lyricsReadabilityGuard != prevEffective.lyricsReadabilityGuard) next.lyricsReadabilityGuard else g.lyricsReadabilityGuard,
+                lyricsDarkTextThreshold = if (next.lyricsDarkTextThreshold != prevEffective.lyricsDarkTextThreshold) next.lyricsDarkTextThreshold else g.lyricsDarkTextThreshold
+            )
+        }
+        globalPlayerStyleConfig = updatedGlobal
+        if (trackId != null && TrackOverrideStore.get(trackId) != null) {
+            TrackOverrideStore.update(trackId, currentTrackDisplayLabel) { ov ->
+                ov.copy(
+                    coverStyle = if (next.coverStyle != prevEffective.coverStyle) null else ov.coverStyle,
+                    titleAlignment = if (next.titleAlignment != prevEffective.titleAlignment) null else ov.titleAlignment,
+                    swipeCoverToSkip = if (next.swipeCoverToSkip != prevEffective.swipeCoverToSkip) null else ov.swipeCoverToSkip,
+                    wavySeekbarEnabled = if (next.wavySeekbarEnabled != prevEffective.wavySeekbarEnabled) null else ov.wavySeekbarEnabled,
+                    playerBgMode = if (next.backgroundMode != prevEffective.backgroundMode) null else ov.playerBgMode,
+                    accentSource = if (next.accentSource != prevEffective.accentSource) null else ov.accentSource,
+                    lyricsGlowLevel = if (next.lyricsGlowLevel != prevEffective.lyricsGlowLevel) null else ov.lyricsGlowLevel,
+                    lyricsBlurLevel = if (next.lyricsBlurLevel != prevEffective.lyricsBlurLevel) null else ov.lyricsBlurLevel,
+                    lyricsAnimationStyle = if (next.lyricsAnimationStyle != prevEffective.lyricsAnimationStyle) null else ov.lyricsAnimationStyle,
+                    lyricsTextAlign = if (next.lyricsTextAlign != prevEffective.lyricsTextAlign) null else ov.lyricsTextAlign,
+                    lyricsTextSize = if (next.lyricsTextSize != prevEffective.lyricsTextSize) null else ov.lyricsTextSize,
+                    motionArtEnabled = if (next.motionArtEnabled != prevEffective.motionArtEnabled) null else ov.motionArtEnabled,
+                    lyricsColorMode = if (next.lyricsColorMode != prevEffective.lyricsColorMode) null else ov.lyricsColorMode,
+                    lyricsCoverAccentTone = if (next.lyricsCoverAccentTone != prevEffective.lyricsCoverAccentTone) null else ov.lyricsCoverAccentTone,
+                    lyricsCustomColorsHex = if (next.lyricsCustomColorsHex != prevEffective.lyricsCustomColorsHex) null else ov.lyricsCustomColorsHex,
+                    lyricsGradientShimmerEnabled = if (next.lyricsGradientShimmerEnabled != prevEffective.lyricsGradientShimmerEnabled) null else ov.lyricsGradientShimmerEnabled,
+                    lyricsGradientSpeed = if (next.lyricsGradientSpeed != prevEffective.lyricsGradientSpeed) null else ov.lyricsGradientSpeed,
+                    lyricsReadabilityGuard = if (next.lyricsReadabilityGuard != prevEffective.lyricsReadabilityGuard) null else ov.lyricsReadabilityGuard,
+                    lyricsDarkTextThreshold = if (next.lyricsDarkTextThreshold != prevEffective.lyricsDarkTextThreshold) null else ov.lyricsDarkTextThreshold
+                )
+            }
+        }
         appContext?.getSharedPreferences(PREFS_SYNC_NAME, Context.MODE_PRIVATE)
             ?.edit()
-            ?.putString(KEY_PLAYER_COVER_STYLE, next.coverStyle.id)
-            ?.putString(KEY_PLAYER_TITLE_ALIGN, next.titleAlignment.id)
-            ?.putBoolean(KEY_PLAYER_SWIPE_SKIP, next.swipeCoverToSkip)
-            ?.putBoolean(KEY_PLAYER_WAVY_SEEK, next.wavySeekbarEnabled)
-            ?.putString(KEY_PLAYER_BG_MODE, next.backgroundMode.id)
-            ?.putString(KEY_PLAYER_ACCENT_SRC, next.accentSource.id)
-            ?.putString(KEY_PLAYER_LYRICS_GLOW, next.lyricsGlowLevel.id)
-            ?.putString(KEY_PLAYER_LYRICS_BLUR, next.lyricsBlurLevel.id)
-            ?.putString(KEY_PLAYER_LYRICS_ANIM, next.lyricsAnimationStyle.id)
-            ?.putString(KEY_PLAYER_LYRICS_ALIGN, next.lyricsTextAlign.id)
-            ?.putString(KEY_PLAYER_LYRICS_SIZE, next.lyricsTextSize.id)
-            ?.putBoolean(KEY_PLAYER_MOTION_ART, next.motionArtEnabled)
-            ?.putString(KEY_PLAYER_LYRICS_COLOR_MODE, next.lyricsColorMode.id)
-            ?.putString(KEY_PLAYER_LYRICS_COVER_ACCENT_TONE, next.lyricsCoverAccentTone.id)
-            ?.putString(KEY_PLAYER_LYRICS_CUSTOM_COLORS, next.lyricsCustomColorsHex.joinToString(","))
-            ?.putBoolean(KEY_PLAYER_LYRICS_GRADIENT_SHIMMER, next.lyricsGradientShimmerEnabled)
-            ?.putFloat(KEY_PLAYER_LYRICS_GRADIENT_SPEED, next.lyricsGradientSpeed)
-            ?.putBoolean(KEY_PLAYER_LYRICS_ADAPTIVE_CONTRAST, next.lyricsAdaptiveContrastEnabled)
-            ?.putString(KEY_PLAYER_LYRICS_READABILITY_GUARD, next.lyricsReadabilityGuard.id)
-            ?.putFloat(KEY_PLAYER_LYRICS_DARK_THRESHOLD, next.lyricsDarkTextThreshold)
+            ?.putString(KEY_PLAYER_COVER_STYLE, updatedGlobal.coverStyle.id)
+            ?.putString(KEY_PLAYER_TITLE_ALIGN, updatedGlobal.titleAlignment.id)
+            ?.putBoolean(KEY_PLAYER_SWIPE_SKIP, updatedGlobal.swipeCoverToSkip)
+            ?.putBoolean(KEY_PLAYER_WAVY_SEEK, updatedGlobal.wavySeekbarEnabled)
+            ?.putString(KEY_PLAYER_BG_MODE, updatedGlobal.backgroundMode.id)
+            ?.putString(KEY_PLAYER_ACCENT_SRC, updatedGlobal.accentSource.id)
+            ?.putString(KEY_PLAYER_LYRICS_GLOW, updatedGlobal.lyricsGlowLevel.id)
+            ?.putString(KEY_PLAYER_LYRICS_BLUR, updatedGlobal.lyricsBlurLevel.id)
+            ?.putString(KEY_PLAYER_LYRICS_ANIM, updatedGlobal.lyricsAnimationStyle.id)
+            ?.putString(KEY_PLAYER_LYRICS_ALIGN, updatedGlobal.lyricsTextAlign.id)
+            ?.putString(KEY_PLAYER_LYRICS_SIZE, updatedGlobal.lyricsTextSize.id)
+            ?.putBoolean(KEY_PLAYER_MOTION_ART, updatedGlobal.motionArtEnabled)
+            ?.putString(KEY_PLAYER_LYRICS_COLOR_MODE, updatedGlobal.lyricsColorMode.id)
+            ?.putString(KEY_PLAYER_LYRICS_COVER_ACCENT_TONE, updatedGlobal.lyricsCoverAccentTone.id)
+            ?.putString(KEY_PLAYER_LYRICS_CUSTOM_COLORS, updatedGlobal.lyricsCustomColorsHex.joinToString(","))
+            ?.putBoolean(KEY_PLAYER_LYRICS_GRADIENT_SHIMMER, updatedGlobal.lyricsGradientShimmerEnabled)
+            ?.putFloat(KEY_PLAYER_LYRICS_GRADIENT_SPEED, updatedGlobal.lyricsGradientSpeed)
+            ?.putBoolean(KEY_PLAYER_LYRICS_ADAPTIVE_CONTRAST, updatedGlobal.lyricsAdaptiveContrastEnabled)
+            ?.putString(KEY_PLAYER_LYRICS_READABILITY_GUARD, updatedGlobal.lyricsReadabilityGuard.id)
+            ?.putFloat(KEY_PLAYER_LYRICS_DARK_THRESHOLD, updatedGlobal.lyricsDarkTextThreshold)
             ?.apply()
+        recomputeEffectiveTrackSettings()
     }
 
-    fun resetLyricsStyleConfig() {
-        updatePlayerStyle { current ->
+    fun resetLyricsStyleConfig(forCurrentTrack: Boolean = _isPerTrackEditScope.value) {
+        updatePlayerStyle(forCurrentTrack = forCurrentTrack) { current ->
             current.copy(
                 lyricsGlowLevel = LyricsGlowLevel.SOFT,
                 lyricsBlurLevel = LyricsBlurLevel.OFF,
@@ -669,12 +858,25 @@ object MediaBridgeStateHolder {
         }
     }
 
-    fun setDynamicBackgroundEnabled(enabled: Boolean) {
-        _dynamicBackgroundEnabled.value = enabled
-        appContext?.getSharedPreferences(PREFS_SYNC_NAME, Context.MODE_PRIVATE)
-            ?.edit()
-            ?.putBoolean(KEY_DYNAMIC_BACKGROUND_ENABLED, enabled)
-            ?.apply()
+    fun setDynamicBackgroundEnabled(enabled: Boolean, forCurrentTrack: Boolean = _isPerTrackEditScope.value) {
+        val trackId = _currentTrackId.value
+        if (forCurrentTrack && trackId != null) {
+            TrackOverrideStore.update(trackId, currentTrackDisplayLabel) {
+                it.copy(dynamicBackgroundEnabled = enabled)
+            }
+        } else {
+            globalDynamicBackgroundEnabled = enabled
+            if (trackId != null && TrackOverrideStore.get(trackId)?.dynamicBackgroundEnabled != null) {
+                TrackOverrideStore.update(trackId, currentTrackDisplayLabel) {
+                    it.copy(dynamicBackgroundEnabled = null)
+                }
+            }
+            appContext?.getSharedPreferences(PREFS_SYNC_NAME, Context.MODE_PRIVATE)
+                ?.edit()
+                ?.putBoolean(KEY_DYNAMIC_BACKGROUND_ENABLED, enabled)
+                ?.apply()
+        }
+        recomputeEffectiveTrackSettings()
     }
 
     fun setAutoResetSyncOffset(enabled: Boolean) {
@@ -687,26 +889,75 @@ object MediaBridgeStateHolder {
 
     internal fun maybeAutoResetSyncOffsetForTrack(trackIdentity: String) {
         if (trackIdentity.isBlank()) return
-        val prev = lastActiveTrackIdentityForOffset
-        if (prev != trackIdentity) {
-            lastActiveTrackIdentityForOffset = trackIdentity
-            if (prev.isNotEmpty() && _autoResetSyncOffset.value && _syncOffsetMs.value != 0) {
-                _syncOffsetMs.value = 0
+        val parts = trackIdentity.split("|")
+        val derivedTrackId = when {
+            parts.size >= 3 -> TrackId.from(parts[1], parts.drop(2).joinToString("|"))
+            parts.size == 2 -> TrackId.from(parts[0], parts[1])
+            else -> TrackId.from("", trackIdentity)
+        }
+        onActiveTrackObserved(
+            trackKeyForOffset = trackIdentity,
+            trackId = derivedTrackId,
+            displayLabel = trackIdentity
+        )
+    }
+
+    private fun onActiveTrackObserved(
+        trackKeyForOffset: String,
+        trackId: TrackId?,
+        displayLabel: String
+    ) {
+        val trackChanged = lastActiveTrackIdentityForOffset != trackKeyForOffset
+        if (trackChanged) {
+            val prev = lastActiveTrackIdentityForOffset
+            lastActiveTrackIdentityForOffset = trackKeyForOffset
+            if (prev.isNotEmpty() && _autoResetSyncOffset.value && globalSyncOffsetMs != 0) {
+                globalSyncOffsetMs = 0
                 appContext?.getSharedPreferences(PREFS_SYNC_NAME, Context.MODE_PRIVATE)
                     ?.edit()
                     ?.putInt(KEY_SYNC_OFFSET_MS, 0)
                     ?.apply()
             }
         }
+        currentTrackDisplayLabel = displayLabel
+        if (_currentTrackId.value?.key != trackId?.key || trackChanged) {
+            _currentTrackId.value = trackId
+            if (trackId == null) {
+                _isPerTrackEditScope.value = false
+            }
+            recomputeEffectiveTrackSettings()
+        }
     }
 
-    fun setSyncOffsetMs(offsetMs: Int) {
+    private fun clearActiveTrackContext() {
+        currentTrackDisplayLabel = ""
+        if (_currentTrackId.value != null) {
+            _currentTrackId.value = null
+            _isPerTrackEditScope.value = false
+            recomputeEffectiveTrackSettings()
+        }
+    }
+
+    fun setSyncOffsetMs(offsetMs: Int, forCurrentTrack: Boolean = _isPerTrackEditScope.value) {
         val clamped = offsetMs.coerceIn(MIN_SYNC_OFFSET_MS, MAX_SYNC_OFFSET_MS)
-        _syncOffsetMs.value = clamped
-        appContext?.getSharedPreferences(PREFS_SYNC_NAME, Context.MODE_PRIVATE)
-            ?.edit()
-            ?.putInt(KEY_SYNC_OFFSET_MS, clamped)
-            ?.apply()
+        val trackId = _currentTrackId.value
+        if (forCurrentTrack && trackId != null) {
+            TrackOverrideStore.update(trackId, currentTrackDisplayLabel) {
+                it.copy(syncOffsetMs = clamped)
+            }
+        } else {
+            globalSyncOffsetMs = clamped
+            if (trackId != null && TrackOverrideStore.get(trackId)?.syncOffsetMs != null) {
+                TrackOverrideStore.update(trackId, currentTrackDisplayLabel) {
+                    it.copy(syncOffsetMs = null)
+                }
+            }
+            appContext?.getSharedPreferences(PREFS_SYNC_NAME, Context.MODE_PRIVATE)
+                ?.edit()
+                ?.putInt(KEY_SYNC_OFFSET_MS, clamped)
+                ?.apply()
+        }
+        recomputeEffectiveTrackSettings()
         syncSnapshot(forcePush = true, forcePositionSync = true)
     }
 
@@ -925,6 +1176,10 @@ object MediaBridgeStateHolder {
 
     // ---- Lyrics Resolution for Built-in Player ----
 
+    private fun buildCandidateSelectionKey(candidate: LyricsCandidate): String {
+        return "${candidate.source}|${candidate.artist.trim().lowercase(Locale.ROOT)}|${candidate.title.trim().lowercase(Locale.ROOT)}|${candidate.syncMode.name}|${candidate.durationSec}"
+    }
+
     fun loadLyricsForCurrentTrack(
         forceRefresh: Boolean = false,
         preferredProvider: String? = null,
@@ -933,13 +1188,38 @@ object MediaBridgeStateHolder {
         val track = _playerUiState.value.takeIf { it.hasMedia }
             ?: _liveState.value.takeIf { it.hasMedia }
             ?: return
-        val effectiveProvider = preferredProvider ?: _preferredLyricsProvider.value
+        val trackId = TrackId.from(track.artist, track.title)
+        val displayLabel = listOf(track.artist, track.title).filter { it.isNotBlank() }.joinToString(" — ")
         if (preferredProvider != null) {
-            _preferredLyricsProvider.value = preferredProvider
+            if (_isPerTrackEditScope.value && trackId != null) {
+                TrackOverrideStore.update(trackId, displayLabel) {
+                    it.copy(preferredLyricsProvider = preferredProvider, selectedCandidateKey = null)
+                }
+            } else {
+                globalPreferredLyricsProvider = preferredProvider
+                if (trackId != null && TrackOverrideStore.get(trackId)?.let {
+                        it.preferredLyricsProvider != null || it.selectedCandidateKey != null
+                    } == true
+                ) {
+                    TrackOverrideStore.update(trackId, displayLabel) {
+                        it.copy(preferredLyricsProvider = null, selectedCandidateKey = null)
+                    }
+                }
+            }
+            recomputeEffectiveTrackSettings()
+        } else if (forceRefresh && trackId != null && TrackOverrideStore.get(trackId)?.selectedCandidateKey != null) {
+            TrackOverrideStore.update(trackId, displayLabel) {
+                it.copy(selectedCandidateKey = null)
+            }
+            recomputeEffectiveTrackSettings()
         }
+        val activeOverride = TrackOverrideStore.get(trackId)
+        val effectiveProvider = preferredProvider ?: activeOverride?.preferredLyricsProvider ?: globalPreferredLyricsProvider
+        val savedCandidateKey = if (preferredProvider == null && !forceRefresh) activeOverride?.selectedCandidateKey else null
+
         val trackKey = "${track.artist}|${track.title}"
         if (lastLyricsTrackKey.isNotEmpty() && lastLyricsTrackKey != trackKey) {
-            // Reset any previous track's manual variant override when track changes
+            // Clear volatile in-memory override only; saved TrackOverride stays intact in TrackOverrideStore
             LyricsCatalogResolver.clearAllManualOverrides()
         }
         if (!forceRefresh && preferredProvider == null && lastLyricsTrackKey == trackKey) {
@@ -967,7 +1247,20 @@ object MediaBridgeStateHolder {
                     forceRefresh = forceRefresh,
                     preferredProvider = effectiveProvider.takeIf { it != "auto" }
                 )
-                _lyricsUiState.value = PlayerLyricsUiState.Loaded(trackKey, res)
+                val restoredRes = if (res.found && !savedCandidateKey.isNullOrBlank()) {
+                    val matched = res.candidates.firstOrNull { cand ->
+                        cand.id == savedCandidateKey || buildCandidateSelectionKey(cand) == savedCandidateKey
+                    }
+                    if (matched != null && matched.id != res.selectedCandidateId) {
+                        LyricsCatalogResolver.setManualOverride(latestTrack.artist, latestTrack.title, matched)
+                        matched.toLyricsResult(res.candidates, res.providerStatuses)
+                    } else {
+                        res
+                    }
+                } else {
+                    res
+                }
+                _lyricsUiState.value = PlayerLyricsUiState.Loaded(trackKey, restoredRes)
             } catch (t: Throwable) {
                 _lyricsUiState.value = PlayerLyricsUiState.Error(
                     trackKey,
@@ -983,6 +1276,13 @@ object MediaBridgeStateHolder {
             ?: return
         val trackKey = "${track.artist}|${track.title}"
         LyricsCatalogResolver.setManualOverride(track.artist, track.title, candidate)
+        TrackId.from(track.artist, track.title)?.let { trackId ->
+            val displayLabel = listOf(track.artist, track.title).filter { it.isNotBlank() }.joinToString(" — ")
+            TrackOverrideStore.update(trackId, displayLabel) {
+                it.copy(selectedCandidateKey = buildCandidateSelectionKey(candidate))
+            }
+            recomputeEffectiveTrackSettings()
+        }
         val existingLoaded = _lyricsUiState.value as? PlayerLyricsUiState.Loaded
         val siblingCandidates = existingLoaded?.result?.candidates?.takeIf { it.isNotEmpty() } ?: listOf(candidate)
         val statuses = existingLoaded?.result?.providerStatuses ?: emptyMap()
@@ -997,6 +1297,7 @@ object MediaBridgeStateHolder {
         if (!connected && simulatedState.get() == null && !TestMediaSimulator.isSimulatorActive.value) {
             clearArtwork()
             clearPositionAnchor()
+            clearActiveTrackContext()
             val wasMediaActive = _liveState.value.hasMedia || _liveState.value.isPlaying
             updateLiveState(
                 data = NowPlayingData.IDLE,
@@ -1187,7 +1488,13 @@ object MediaBridgeStateHolder {
         if (TestMediaSimulator.isSimulatorActive.value) {
             val track = TestMediaSimulator.currentTrack
             val trackIdentity = "${track.playerPackage}|${track.artist}|${track.title}"
-            maybeAutoResetSyncOffsetForTrack(trackIdentity)
+            val trackId = TrackId.from(track.artist, track.title)
+            val displayLabel = listOf(track.artist, track.title).filter { it.isNotBlank() }.joinToString(" — ")
+            onActiveTrackObserved(
+                trackKeyForOffset = trackId?.key ?: trackIdentity,
+                trackId = trackId,
+                displayLabel = displayLabel
+            )
             val isPlaying = TestMediaSimulator.isPlaying.value
             val simArt = resolveSimulatorArtwork()
             val rawPos = TestMediaSimulator.getEstimatedPositionMs()
@@ -1264,6 +1571,7 @@ object MediaBridgeStateHolder {
         val controller = activeController.get() ?: run {
             clearArtwork()
             clearPositionAnchor()
+            clearActiveTrackContext()
             if (_playerUiState.value.hasMedia) {
                 _playerUiState.value = NowPlayingData.IDLE
             }
@@ -1286,6 +1594,7 @@ object MediaBridgeStateHolder {
             if (state == null || (!isPlaying && !isPausedRetained)) {
                 clearArtwork()
                 clearPositionAnchor()
+                clearActiveTrackContext()
                 if (_playerUiState.value.hasMedia) {
                     _playerUiState.value = NowPlayingData.IDLE
                 }
@@ -1314,7 +1623,13 @@ object MediaBridgeStateHolder {
 
             val (calcPosMs, calcKnown) = calculatePosition(state, duration)
             val trackIdentity = "$packageName|$artist|$title"
-            maybeAutoResetSyncOffsetForTrack(trackIdentity)
+            val trackId = TrackId.from(artist, title)
+            val displayLabel = listOf(artist, title).filter { it.isNotBlank() }.joinToString(" — ")
+            onActiveTrackObserved(
+                trackKeyForOffset = trackId?.key ?: trackIdentity,
+                trackId = trackId,
+                displayLabel = displayLabel
+            )
             val nowElapsed = SystemClock.elapsedRealtime()
             val inSeekGrace = trackIdentity == seekGraceTrackIdentity && nowElapsed < seekGraceUntilElapsedMs
             val rawPosMs = if (inSeekGrace) {

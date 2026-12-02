@@ -138,6 +138,7 @@ object CrashReportManager {
         val autoResetOffset = MediaBridgeStateHolder.autoResetSyncOffset.value
         val serviceConnected = MediaBridgeStateHolder.isServiceConnected.value
         val recentNetworkErrors = NetworkLogStore.entries.value.filter { it.isError }.take(15)
+        val lyricsDiagReport = MediaBridgeStateHolder.lyricsDiagnosticsReport.value
         val lastCrash = readLastCrash(appCtx)
 
         val sdf = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault())
@@ -194,6 +195,11 @@ object CrashReportManager {
                 recentNetworkErrors.forEach { entry ->
                     appendLine(formatNetworkErrorLine(entry))
                 }
+            }
+            if (lyricsDiagReport != null) {
+                appendLine()
+                appendLine("[Последняя проверка источников лирики]")
+                appendLine(lyricsDiagReport.formatCompactReportSection())
             }
             appendLine()
             appendLine("[Последний краш]")
