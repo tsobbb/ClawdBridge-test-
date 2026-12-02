@@ -1,4 +1,5 @@
 import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
+import java.util.Properties
 
 plugins {
   alias(libs.plugins.android.application)
@@ -8,16 +9,23 @@ plugins {
   alias(libs.plugins.google.services)
 }
 
+val releaseKeystorePropertiesFile = rootProject.file("keystore.properties")
+val releaseKeystoreProperties = Properties().apply {
+  if (releaseKeystorePropertiesFile.exists()) {
+    releaseKeystorePropertiesFile.inputStream().use { load(it) }
+  }
+}
+
 android {
-  namespace = "com.example"
+  namespace = "com.clawdbridge.app"
   compileSdk { version = release(36) { minorApiLevel = 1 } }
 
   defaultConfig {
-    applicationId = "com.aistudio.clawdbridge.msrv"
+    applicationId = "com.clawdbridge.app"
     minSdk = 26
     targetSdk = 36
-    versionCode = 3
-    versionName = "2.3.0"
+    versionCode = 12
+    versionName = "2.3.0-test.1"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -26,11 +34,22 @@ android {
   // and updating Android apps in AI Studio.
   signingConfigs {
     create("release") {
-      val keystorePath = System.getenv("KEYSTORE_PATH") ?: "${rootDir}/my-upload-key.jks"
-      storeFile = file(keystorePath)
-      storePassword = System.getenv("STORE_PASSWORD")
-      keyAlias = "upload"
+      val envPath = System.getenv("KEYSTORE_PATH")?.trim().orEmpty()
+      val propPath = releaseKeystoreProperties.getProperty("storeFile")?.trim().orEmpty()
+      val resolvedPath = when {
+        envPath.isNotEmpty() -> envPath
+        propPath.isNotEmpty() -> propPath
+        else -> "signing/clawdbridge-release.jks"
+      }
+      storeFile = rootProject.file(resolvedPath)
+      storePassword = System.getenv("KEYSTORE_PASSWORD")
+        ?: System.getenv("STORE_PASSWORD")
+        ?: releaseKeystoreProperties.getProperty("storePassword")
+      keyAlias = System.getenv("KEY_ALIAS")
+        ?: releaseKeystoreProperties.getProperty("keyAlias")
+        ?: "clawdbridge-release"
       keyPassword = System.getenv("KEY_PASSWORD")
+        ?: releaseKeystoreProperties.getProperty("keyPassword")
     }
     create("debugConfig") {
       storeFile = file("${rootDir}/debug.keystore")
@@ -43,7 +62,8 @@ android {
   buildTypes {
     release {
       isCrunchPngs = false
-      isMinifyEnabled = false
+      isMinifyEnabled = true
+      isShrinkResources = true
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
       // Do not remove or modify this signingConfig assignment. It is necessary for Android apps in
       // AI Studio.
