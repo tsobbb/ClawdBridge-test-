@@ -190,11 +190,11 @@ object LyricsCatalogResolver {
     private var cachedMusixmatchTokenExpiresAtMs: Long = 0L
 
     private val PAREN_JUNK_REGEX = Regex(
-        """[\(\[]\s*(?:prod\.?|produced\s+by|w/|with|feat\.?|ft\.?|featuring|official(?:\s+(?:audio|video|music\s+video|visualizer|lyric\s+video))?|audio|video|visualizer|lyrics?|slowed(?:\s*\+?\s*reverb)?|reverb|sped\s*up|speed\s*up|nightcore|explicit|clean|hd|hq|4k)[^)\]]*[\)\]]""",
+        """[\(\[]\s*(?:prod\.?|produced\s+by|w/|/w\.?|with|feat\.?|ft\.?|featuring|official(?:\s+(?:audio|video|music\s+video|visualizer|lyric\s+video))?|music\s+video|lyric\s+video|audio|video|visualizer|lyrics?|slowed(?:\s*\+?\s*reverb)?|reverb|sped\s*up|speed\s*up|nightcore|explicit|clean|hd|hq|4k)[^)\]]*[\)\]]""",
         RegexOption.IGNORE_CASE
     )
     private val TRAILING_FEAT_PROD_REGEX = Regex(
-        """\b(?:prod\.?\s*(?:by)?|feat\.?|ft\.?|featuring)\s+[^-–—|(]+""",
+        """(?:^|\s)(?:prod\.?\s*(?:by)?|feat\.?|ft\.?|featuring|/w\.?|w/)\s+[^-–—|(]+""",
         RegexOption.IGNORE_CASE
     )
     private val EMOJI_AND_SYMBOL_REGEX = Regex("""[\p{So}\p{Cn}\uFE0F\u200D]""")
@@ -317,9 +317,9 @@ object LyricsCatalogResolver {
             val effRight = coreRight.ifBlank { cleanRightRaw }
             if (effLeft.isNotBlank() && effRight.isNotBlank()) {
                 // H2a: (Left = Artist, Right = Title)
-                addHypothesis(cleanLeftRaw, effRight, isSplit = true, label = "H2(L-R)")
+                addHypothesis(effLeft, effRight, isSplit = true, label = "H2(L-R)")
                 // H2b: (Right = Artist, Left = Title)
-                addHypothesis(cleanRightRaw, effLeft, isSplit = true, label = "H2(R-L)")
+                addHypothesis(effRight, effLeft, isSplit = true, label = "H2(R-L)")
             }
         }
 
@@ -368,13 +368,13 @@ object LyricsCatalogResolver {
     }
 
     private fun extractFeatArtists(input: String, out: MutableSet<String>) {
-        val parenFeat = Regex("""[\(\[]\s*(?:feat\.?|ft\.?|featuring|w/|with)\s+([^)\]]+)[\)\]]""", RegexOption.IGNORE_CASE)
+        val parenFeat = Regex("""[\(\[]\s*(?:feat\.?|ft\.?|featuring|/w\.?|w/|with)\s+([^)\]]+)[\)\]]""", RegexOption.IGNORE_CASE)
         parenFeat.findAll(input).forEach { m ->
             splitArtistParts(stripJunkPreserveSeparator(m.groupValues[1])).forEach { part ->
                 if (part.isNotBlank()) out.add(part)
             }
         }
-        val inlineFeat = Regex("""\b(?:feat\.?|ft\.?|featuring)\s+([^-–—|(\[]+)""", RegexOption.IGNORE_CASE)
+        val inlineFeat = Regex("""(?:^|\s)(?:feat\.?|ft\.?|featuring|/w\.?|w/)\s+([^-–—|(\[]+)""", RegexOption.IGNORE_CASE)
         inlineFeat.findAll(input).forEach { m ->
             splitArtistParts(stripJunkPreserveSeparator(m.groupValues[1])).forEach { part ->
                 if (part.isNotBlank()) out.add(part)
@@ -385,7 +385,7 @@ object LyricsCatalogResolver {
     internal fun splitTitleAndInlineCollaborators(titleSegment: String): Pair<String, List<String>> {
         if (titleSegment.isBlank()) return "" to emptyList()
         val match = Regex(
-            """^(.+?)\s+(?:\+\s*([^+].+)|(?:w/|with)\s+(.+))$""",
+            """^(.+?)\s+(?:\+\s*([^+].+)|(?:/w\.?|w/|with)\s+(.+))$""",
             RegexOption.IGNORE_CASE
         ).find(titleSegment.trim()) ?: return titleSegment.trim() to emptyList()
 
@@ -599,19 +599,21 @@ object LyricsCatalogResolver {
         candidateArtist: String,
         candidateTitle: String,
         candidateDurationSec: Int,
-        requireStrictNoDurationThresholds: Boolean
+        requireStrictNoDurationThresholds: Boolean,
+        maxDurationDiffSec: Int = 15
     ): MatchEvaluation? {
         if (candidateTitle.isBlank()) return null
 
-        // Hard duration filter: ±15 seconds across ALL sources when both durations are known
+        // Duration filter: ±15s default (±20s..25s on SoundCloud/fallback passes) when both durations are known
         var durationBonus = 0f
         if (trackDurationSec > 0 && candidateDurationSec > 0) {
             val diff = abs(candidateDurationSec - trackDurationSec)
-            if (diff > 15) return null
+            if (diff > maxDurationDiffSec) return null
             durationBonus = when {
                 diff <= 2 -> 40f
                 diff <= 7 -> 25f
-                else -> 10f
+                diff <= 15 -> 10f
+                else -> 2f
             }
         }
 
@@ -657,6 +659,159 @@ object LyricsCatalogResolver {
             }
         }
         return bestEval
+    }
+
+    private val PLACEHOLDER_ARTIST_TOKENS = setOf(
+        "", "unknown", "unknown artist", "various", "various artists", "va", "v a", "none", "n a"
+    )
+
+    internal fun isPlaceholderArtist(artist: String): Boolean {
+        return normalizeForMatch(artist) in PLACEHOLDER_ARTIST_TOKENS
+    }
+
+    internal fun evaluateCandidateWithSplitFallback(
+        plan: LyricsQueryPlan,
+        trackDurationSec: Int,
+        candidateArtist: String,
+        candidateTitle: String,
+        candidateDurationSec: Int,
+        requireStrictNoDurationThresholds: Boolean,
+        maxDurationDiffSec: Int = 15,
+        allowUnknownArtistCombinedTitle: Boolean = true
+    ): MatchEvaluation? {
+        evaluateCandidateMetadata(
+            plan = plan,
+            trackDurationSec = trackDurationSec,
+            candidateArtist = candidateArtist,
+            candidateTitle = candidateTitle,
+            candidateDurationSec = candidateDurationSec,
+            requireStrictNoDurationThresholds = requireStrictNoDurationThresholds,
+            maxDurationDiffSec = maxDurationDiffSec
+        )?.let { return it }
+
+        val placeholderArtist = isPlaceholderArtist(candidateArtist)
+        val cleanedTitle = stripMetadataJunk(candidateTitle)
+        if (cleanedTitle.isNotBlank() && cleanedTitle != candidateTitle) {
+            evaluateCandidateMetadata(
+                plan = plan,
+                trackDurationSec = trackDurationSec,
+                candidateArtist = candidateArtist,
+                candidateTitle = cleanedTitle,
+                candidateDurationSec = candidateDurationSec,
+                requireStrictNoDurationThresholds = requireStrictNoDurationThresholds,
+                maxDurationDiffSec = maxDurationDiffSec
+            )?.let { return it }
+        }
+
+        val titleForSplit = stripJunkPreserveSeparator(candidateTitle)
+        val byPair = Regex("""^(.+?)\s+by\s+(.+)$""", RegexOption.IGNORE_CASE).find(titleForSplit)?.let {
+            it.groupValues[1].trim() to it.groupValues[2].trim()
+        }
+        val embeddedPair = splitTitleArtistPair(titleForSplit) ?: byPair
+        if (embeddedPair != null) {
+            val (rawLeft, rawRight) = embeddedPair
+            val left = stripMetadataJunk(rawLeft).ifBlank { rawLeft }
+            val right = stripMetadataJunk(rawRight).ifBlank { rawRight }
+            val candArtistNorm = normalizeForMatch(candidateArtist)
+            val lrEval = evaluateCandidateMetadata(
+                plan = plan,
+                trackDurationSec = trackDurationSec,
+                candidateArtist = left,
+                candidateTitle = right,
+                candidateDurationSec = candidateDurationSec,
+                requireStrictNoDurationThresholds = requireStrictNoDurationThresholds,
+                maxDurationDiffSec = maxDurationDiffSec
+            )?.takeIf {
+                placeholderArtist ||
+                    candArtistNorm.isBlank() ||
+                    computeFieldSimilarity(candidateArtist, left) >= 0.45f ||
+                    it.artistSim >= 0.80f
+            }
+            val rlEval = evaluateCandidateMetadata(
+                plan = plan,
+                trackDurationSec = trackDurationSec,
+                candidateArtist = right,
+                candidateTitle = left,
+                candidateDurationSec = candidateDurationSec,
+                requireStrictNoDurationThresholds = requireStrictNoDurationThresholds,
+                maxDurationDiffSec = maxDurationDiffSec
+            )?.takeIf {
+                placeholderArtist ||
+                    candArtistNorm.isBlank() ||
+                    computeFieldSimilarity(candidateArtist, right) >= 0.45f ||
+                    it.artistSim >= 0.80f
+            }
+            val bestEmbedded = when {
+                lrEval != null && rlEval != null -> if (rlEval.score > lrEval.score) rlEval else lrEval
+                else -> lrEval ?: rlEval
+            }
+            if (bestEmbedded != null) return bestEmbedded
+        }
+
+        if (allowUnknownArtistCombinedTitle && placeholderArtist && candidateTitle.isNotBlank()) {
+            if (trackDurationSec > 0 && candidateDurationSec > 0 && abs(candidateDurationSec - trackDurationSec) > maxDurationDiffSec) {
+                return null
+            }
+            val candTitleTokens = normalizeForMatch(candidateTitle).split(" ").filter { it.isNotBlank() }
+            if (candTitleTokens.size >= 2) {
+                val candCombinedLower = candidateTitle.lowercase(Locale.US)
+                var modifierPenalty = 0f
+                for (mod in VERSION_MODIFIERS) {
+                    val candHas = Regex("""\b${Regex.escape(mod)}\b""", RegexOption.IGNORE_CASE).containsMatchIn(candCombinedLower)
+                    if (candHas && mod !in plan.originalModifiers) {
+                        modifierPenalty -= 40f
+                        break
+                    }
+                }
+                if (requireStrictNoDurationThresholds && modifierPenalty < 0f) return null
+
+                var bestCombined: MatchEvaluation? = null
+                for (hyp in plan.hypotheses) {
+                    if (hyp.artist.isBlank() || hyp.title.isBlank()) continue
+                    val aTokens = normalizeForMatch(hyp.artist).split(" ").filter { it.isNotBlank() }
+                    val tTokens = normalizeForMatch(hyp.title).split(" ").filter { it.isNotBlank() }
+                    if (aTokens.isEmpty() || tTokens.isEmpty()) continue
+                    val candSet = candTitleTokens.toSet()
+                    if (aTokens.all { it in candSet } && tTokens.all { it in candSet }) {
+                        val combinedSim = computeSymmetricTokenSimilarity("${hyp.artist} ${hyp.title}", candidateTitle)
+                        if (combinedSim >= 0.72f) {
+                            val durBonus = if (trackDurationSec > 0 && candidateDurationSec > 0) {
+                                val diff = abs(candidateDurationSec - trackDurationSec)
+                                when {
+                                    diff <= 2 -> 40f
+                                    diff <= 7 -> 25f
+                                    diff <= 15 -> 10f
+                                    else -> 2f
+                                }
+                            } else 0f
+                            val cand = MatchEvaluation(
+                                accepted = true,
+                                score = (combinedSim * 170f) + durBonus + modifierPenalty,
+                                titleSim = combinedSim,
+                                artistSim = combinedSim,
+                                bestHypothesis = hyp
+                            )
+                            if (bestCombined == null || cand.score > bestCombined.score) {
+                                bestCombined = cand
+                            }
+                        }
+                    }
+                }
+                if (bestCombined != null) return bestCombined
+            }
+        }
+        return null
+    }
+
+    private fun extractFallbackTitleQueries(plan: LyricsQueryPlan): List<String> {
+        val out = linkedSetOf<String>()
+        plan.hypotheses
+            .filter { it.isSplitHypothesis && !it.label.startsWith("H2(R-L)") && it.title.isNotBlank() }
+            .forEach { out.add(it.title.trim()) }
+        if (plan.cleanTitle.isNotBlank()) {
+            out.add(plan.cleanTitle.trim())
+        }
+        return out.toList()
     }
 
     // ---- 4. Public Entry Point & Orchestration ----
@@ -1089,7 +1244,7 @@ object LyricsCatalogResolver {
                     continue
                 }
                 val body = res.body ?: continue
-                runCatching { JSONObject(body) }.getOrNull()?.let { obj ->
+                parseCompatJsonObject(body)?.let { obj ->
                     parseLrcLibCandidate(obj, plan, trackDurationSec, idx = 0)?.let { cand ->
                         collected.add(cand)
                         if (cand.synced) hasFoundSynced = true
@@ -1131,7 +1286,7 @@ object LyricsCatalogResolver {
                             continue
                         }
                         val body = res.body ?: continue
-                        val arr = runCatching { JSONArray(body) }.getOrNull() ?: continue
+                        val arr = parseCompatJsonArray(body) ?: continue
                         for (i in 0 until arr.length().coerceAtMost(20)) {
                             val item = arr.optJSONObject(i) ?: continue
                             parseLrcLibCandidate(item, plan, trackDurationSec, idx = i)?.let { cand ->
@@ -1145,12 +1300,19 @@ object LyricsCatalogResolver {
                 }
             }
 
-            // Pure-Title server-side fallback strictly filtered locally by evaluateCandidateMetadata & ±15s
-            if (!diagCap && collected.isEmpty() && plan.cleanTitle.isNotBlank()) {
-                val pureUrls = listOf(
-                    "https://lrclib.net/api/search?track_name=${urlEncode(plan.cleanTitle)}",
-                    "https://lrclib.net/api/search?q=${urlEncode(plan.cleanTitle)}"
-                )
+            // Pure-Title / Free-Text server-side fallback with relaxed ±20s tolerance for SoundCloud drift
+            if (!diagCap && !hasFoundSynced) {
+                val fallbackQueries = extractFallbackTitleQueries(plan)
+                val pureUrls = buildList {
+                    for (qTitle in fallbackQueries.take(2)) {
+                        add("https://lrclib.net/api/search?track_name=${urlEncode(qTitle)}")
+                        add("https://lrclib.net/api/search?q=${urlEncode(qTitle)}")
+                    }
+                    val firstHyp = plan.hypotheses.firstOrNull()
+                    if (firstHyp != null && firstHyp.artist.isNotBlank() && firstHyp.title.isNotBlank()) {
+                        add("https://lrclib.net/api/search?q=${urlEncode("${firstHyp.artist} ${firstHyp.title}")}")
+                    }
+                }.distinct()
                 for (url in pureUrls) {
                     val res = BridgeHttpClient.getTextDetailed(
                         url = url,
@@ -1169,10 +1331,10 @@ object LyricsCatalogResolver {
                         continue
                     }
                     val body = res.body ?: continue
-                    val arr = runCatching { JSONArray(body) }.getOrNull() ?: continue
+                    val arr = parseCompatJsonArray(body) ?: continue
                     for (i in 0 until arr.length().coerceAtMost(20)) {
                         val item = arr.optJSONObject(i) ?: continue
-                        parseLrcLibCandidate(item, plan, trackDurationSec, idx = i)?.let { cand ->
+                        parseLrcLibCandidate(item, plan, trackDurationSec, idx = i, maxDurationDiffSec = 20)?.let { cand ->
                             collected.add(cand)
                             if (cand.synced) hasFoundSynced = true
                         }
@@ -1195,23 +1357,25 @@ object LyricsCatalogResolver {
     }
 
     private fun parseLrcLibCandidate(
-        obj: JSONObject,
+        obj: CompatJsonObj,
         plan: LyricsQueryPlan,
         trackDurationSec: Int,
-        idx: Int
+        idx: Int,
+        maxDurationDiffSec: Int = 15
     ): LyricsCandidate? {
         if (obj.optBoolean("instrumental", false)) return null
         val itemArtist = obj.optString("artistName").trim()
         val itemTitle = obj.optString("trackName").trim()
         val itemDurationSec = obj.optDouble("duration", 0.0).toInt().coerceAtLeast(0)
 
-        val eval = evaluateCandidateMetadata(
+        val eval = evaluateCandidateWithSplitFallback(
             plan = plan,
             trackDurationSec = trackDurationSec,
             candidateArtist = itemArtist,
             candidateTitle = itemTitle,
             candidateDurationSec = itemDurationSec,
-            requireStrictNoDurationThresholds = false
+            requireStrictNoDurationThresholds = false,
+            maxDurationDiffSec = maxDurationDiffSec
         ) ?: return null
 
         val syncedRaw = obj.optString("syncedLyrics").takeIf { it != "null" && it.isNotBlank() } ?: ""
@@ -1276,47 +1440,18 @@ object LyricsCatalogResolver {
     private fun evaluateNetEaseSong(
         plan: LyricsQueryPlan,
         trackDurationSec: Int,
-        song: NetEaseSearchSong
+        song: NetEaseSearchSong,
+        maxDurationDiffSec: Int = 15
     ): MatchEvaluation? {
-        evaluateCandidateMetadata(
+        return evaluateCandidateWithSplitFallback(
             plan = plan,
             trackDurationSec = trackDurationSec,
             candidateArtist = song.artist,
             candidateTitle = song.title,
             candidateDurationSec = song.durationSec,
-            requireStrictNoDurationThresholds = false
-        )?.let { return it }
-
-        val combinedLower = "${song.artist} ${song.title}".lowercase(Locale.US)
-        val hasUnrequestedModifier = VERSION_MODIFIERS.any { mod ->
-            Regex("""\b${Regex.escape(mod)}\b""", RegexOption.IGNORE_CASE).containsMatchIn(combinedLower) &&
-                mod !in plan.originalModifiers
-        }
-        if (hasUnrequestedModifier) return null
-
-        val cleanedTitle = stripMetadataJunk(song.title)
-        if (cleanedTitle.isNotBlank() && cleanedTitle != song.title) {
-            evaluateCandidateMetadata(
-                plan = plan,
-                trackDurationSec = trackDurationSec,
-                candidateArtist = song.artist,
-                candidateTitle = cleanedTitle,
-                candidateDurationSec = song.durationSec,
-                requireStrictNoDurationThresholds = false
-            )?.let { return it }
-        }
-        val splitCore = splitTitleArtistPair(song.title)?.first?.trim()
-        if (!splitCore.isNullOrBlank() && splitCore != song.title) {
-            return evaluateCandidateMetadata(
-                plan = plan,
-                trackDurationSec = trackDurationSec,
-                candidateArtist = song.artist,
-                candidateTitle = splitCore,
-                candidateDurationSec = song.durationSec,
-                requireStrictNoDurationThresholds = false
-            )
-        }
-        return null
+            requireStrictNoDurationThresholds = false,
+            maxDurationDiffSec = maxDurationDiffSec
+        )
     }
 
     private fun fetchNetEaseCandidates(
@@ -1377,29 +1512,30 @@ object LyricsCatalogResolver {
                 val body = res.body ?: continue
                 for (song in parseNetEaseSearchSongs(body)) {
                     if (!seenIds.add(song.songId)) continue
-                    val eval = evaluateNetEaseSong(plan, trackDurationSec, song) ?: continue
+                    val eval = evaluateNetEaseSong(plan, trackDurationSec, song, maxDurationDiffSec = 15) ?: continue
                     scoredSongs.add(PreScoredSong(song.songId, song.title, song.artist, song.durationSec, eval))
                 }
                 if (scoredSongs.isNotEmpty()) break
             }
 
-            if (!diagCap && scoredSongs.isEmpty() && plan.cleanTitle.isNotBlank()) {
-                val res = BridgeHttpClient.postFormDetailed(
-                    url = "https://music.163.com/api/cloudsearch/pc",
-                    formBody = "s=${urlEncode(plan.cleanTitle)}&type=1&limit=5&offset=0",
-                    useCatalogClient = true,
-                    headers = headers,
-                    customCallTimeoutMs = 5500L,
-                    ignoreCooldown = ignoreCooldown
-                )
-                probeTrace?.recordResult(res.httpCode, res.errorLabel)
-                val body = res.body
-                if (body != null) {
+            if (!diagCap && scoredSongs.isEmpty()) {
+                for (fallbackTitle in extractFallbackTitleQueries(plan).take(2)) {
+                    val res = BridgeHttpClient.postFormDetailed(
+                        url = "https://music.163.com/api/cloudsearch/pc",
+                        formBody = "s=${urlEncode(fallbackTitle)}&type=1&limit=6&offset=0",
+                        useCatalogClient = true,
+                        headers = headers,
+                        customCallTimeoutMs = 5500L,
+                        ignoreCooldown = ignoreCooldown
+                    )
+                    probeTrace?.recordResult(res.httpCode, res.errorLabel)
+                    val body = res.body ?: continue
                     for (song in parseNetEaseSearchSongs(body)) {
                         if (!seenIds.add(song.songId)) continue
-                        val eval = evaluateNetEaseSong(plan, trackDurationSec, song) ?: continue
+                        val eval = evaluateNetEaseSong(plan, trackDurationSec, song, maxDurationDiffSec = 20) ?: continue
                         scoredSongs.add(PreScoredSong(song.songId, song.title, song.artist, song.durationSec, eval))
                     }
+                    if (scoredSongs.isNotEmpty()) break
                 }
             }
 
@@ -1421,7 +1557,7 @@ object LyricsCatalogResolver {
                     break
                 }
                 val lyricBody = lrcRes.body ?: continue
-                val lyricJson = runCatching { JSONObject(lyricBody) }.getOrNull() ?: continue
+                val lyricJson = parseCompatJsonObject(lyricBody) ?: continue
                 if (lyricJson.optBoolean("nolyric", false) || lyricJson.optBoolean("uncollected", false)) continue
 
                 val yrcRaw = lyricJson.optJSONObject("yrc")?.optString("lyric").orEmpty()
@@ -1554,7 +1690,7 @@ object LyricsCatalogResolver {
                     continue
                 }
                 val body = res.body ?: continue
-                val infoArr = runCatching { JSONObject(body).optJSONObject("data")?.optJSONArray("info") }.getOrNull() ?: continue
+                val infoArr = parseCompatJsonObject(body)?.optJSONObject("data")?.optJSONArray("info") ?: continue
                 for (i in 0 until infoArr.length().coerceAtMost(8)) {
                     val item = infoArr.optJSONObject(i) ?: continue
                     val hash = item.optString("hash").trim()
@@ -1562,7 +1698,7 @@ object LyricsCatalogResolver {
                     val candTitle = item.optString("songname").trim()
                     val candArtist = item.optString("singername").trim()
                     val candDurSec = item.optInt("duration", 0).coerceAtLeast(0)
-                    val eval = evaluateCandidateMetadata(
+                    val eval = evaluateCandidateWithSplitFallback(
                         plan = plan,
                         trackDurationSec = trackDurationSec,
                         candidateArtist = candArtist,
@@ -1574,36 +1710,40 @@ object LyricsCatalogResolver {
                 }
             }
 
-            if (!diagCap && preMatches.isEmpty() && plan.cleanTitle.isNotBlank()) {
-                val searchUrl = "https://mobileservice.kugou.com/api/v3/search/song?format=json&keyword=${urlEncode(plan.cleanTitle)}&page=1&pagesize=10&showtype=1"
-                val res = BridgeHttpClient.getTextDetailed(
-                    url = searchUrl,
-                    useCatalogClient = true,
-                    headers = headers,
-                    maxRetries = 0,
-                    customCallTimeoutMs = 4500L,
-                    ignoreCooldown = ignoreCooldown
-                )
-                probeTrace?.recordResult(res.httpCode, res.errorLabel)
-                val infoArr = res.body?.let { runCatching { JSONObject(it).optJSONObject("data")?.optJSONArray("info") }.getOrNull() }
-                if (infoArr != null) {
-                    for (i in 0 until infoArr.length().coerceAtMost(10)) {
-                        val item = infoArr.optJSONObject(i) ?: continue
-                        val hash = item.optString("hash").trim()
-                        if (hash.isBlank() || !seenHashes.add(hash)) continue
-                        val candTitle = item.optString("songname").trim()
-                        val candArtist = item.optString("singername").trim()
-                        val candDurSec = item.optInt("duration", 0).coerceAtLeast(0)
-                        val eval = evaluateCandidateMetadata(
-                            plan = plan,
-                            trackDurationSec = trackDurationSec,
-                            candidateArtist = candArtist,
-                            candidateTitle = candTitle,
-                            candidateDurationSec = candDurSec,
-                            requireStrictNoDurationThresholds = false
-                        ) ?: continue
-                        preMatches.add(KuGouPreMatch(hash, candTitle, candArtist, candDurSec, eval))
+            if (!diagCap && preMatches.isEmpty()) {
+                for (fallbackQuery in extractFallbackTitleQueries(plan).take(2)) {
+                    val searchUrl = "https://mobileservice.kugou.com/api/v3/search/song?format=json&keyword=${urlEncode(fallbackQuery)}&page=1&pagesize=10&showtype=1"
+                    val res = BridgeHttpClient.getTextDetailed(
+                        url = searchUrl,
+                        useCatalogClient = true,
+                        headers = headers,
+                        maxRetries = 0,
+                        customCallTimeoutMs = 4500L,
+                        ignoreCooldown = ignoreCooldown
+                    )
+                    probeTrace?.recordResult(res.httpCode, res.errorLabel)
+                    val infoArr = res.body?.let { parseCompatJsonObject(it)?.optJSONObject("data")?.optJSONArray("info") }
+                    if (infoArr != null) {
+                        for (i in 0 until infoArr.length().coerceAtMost(10)) {
+                            val item = infoArr.optJSONObject(i) ?: continue
+                            val hash = item.optString("hash").trim()
+                            if (hash.isBlank() || !seenHashes.add(hash)) continue
+                            val candTitle = item.optString("songname").trim()
+                            val candArtist = item.optString("singername").trim()
+                            val candDurSec = item.optInt("duration", 0).coerceAtLeast(0)
+                            val eval = evaluateCandidateWithSplitFallback(
+                                plan = plan,
+                                trackDurationSec = trackDurationSec,
+                                candidateArtist = candArtist,
+                                candidateTitle = candTitle,
+                                candidateDurationSec = candDurSec,
+                                requireStrictNoDurationThresholds = false,
+                                maxDurationDiffSec = 20
+                            ) ?: continue
+                            preMatches.add(KuGouPreMatch(hash, candTitle, candArtist, candDurSec, eval))
+                        }
                     }
+                    if (preMatches.isNotEmpty()) break
                 }
             }
 
@@ -1626,7 +1766,7 @@ object LyricsCatalogResolver {
                     break
                 }
                 val searchBody = lrcSearchRes.body ?: continue
-                val candsArr = runCatching { JSONObject(searchBody).optJSONArray("candidates") }.getOrNull() ?: continue
+                val candsArr = parseCompatJsonObject(searchBody)?.optJSONArray("candidates") ?: continue
                 val firstLrc = candsArr.optJSONObject(0) ?: continue
                 val lrcId = firstLrc.optString("id").trim()
                 val accesskey = firstLrc.optString("accesskey").trim()
@@ -1643,7 +1783,7 @@ object LyricsCatalogResolver {
                 )
                 probeTrace?.recordResult(dlRes.httpCode, dlRes.errorLabel)
                 val dlBody = dlRes.body ?: continue
-                val base64Content = runCatching { JSONObject(dlBody).optString("content") }.getOrNull().orEmpty()
+                val base64Content = parseCompatJsonObject(dlBody)?.optString("content").orEmpty()
                 val decodedLrc = decodeKuGouBase64Lrc(base64Content) ?: continue
                 val parsedLines = stripCreditMetaLinesIfBodyExists(parseLrcLines(decodedLrc))
                 if (parsedLines.size >= MIN_SYNCED_LINES) {
@@ -1702,10 +1842,88 @@ object LyricsCatalogResolver {
         var lastNote = "200 (0 совп.)"
         val diagCap = probeTrace != null
 
+        fun queryMirrorSet(params: String, hyp: LyricsHypothesis, relaxedDuration: Boolean): Boolean {
+            for ((mirrorIdx, mirror) in LYRICSPLUS_MIRRORS.withIndex()) {
+                val res = BridgeHttpClient.getTextDetailed(
+                    url = "$mirror/v2/lyrics/get?$params",
+                    useCatalogClient = true,
+                    headers = headers,
+                    maxRetries = 0,
+                    customCallTimeoutMs = if (diagCap) 3000L else 4500L,
+                    ignoreCooldown = ignoreCooldown || mirrorIdx > 0
+                )
+                probeTrace?.recordResult(res.httpCode, res.errorLabel)
+                if (res.httpCode == 403 || res.httpCode == 429) {
+                    lastNote = res.errorLabel ?: "HTTP ${res.httpCode}"
+                    continue
+                }
+                if (res.isCooldown || res.errorLabel != null) {
+                    lastNote = res.errorLabel ?: lastNote
+                    continue
+                }
+                val body = res.body ?: continue
+                val parsed = parseLyricsPlusJson(body) ?: continue
+                val candArtist = parsed.artist.ifBlank { hyp.artist }
+                val candTitle = parsed.title.ifBlank { hyp.title }
+                val candDur = parsed.durationSec
+                val eval = evaluateCandidateWithSplitFallback(
+                    plan = plan,
+                    trackDurationSec = trackDurationSec,
+                    candidateArtist = candArtist,
+                    candidateTitle = candTitle,
+                    candidateDurationSec = candDur,
+                    requireStrictNoDurationThresholds = false,
+                    maxDurationDiffSec = if (relaxedDuration) 20 else 15
+                ) ?: continue
+
+                val cleanLines = stripCreditMetaLinesIfBodyExists(parsed.lines)
+                if (cleanLines.size >= MIN_SYNCED_LINES) {
+                    val hasWordSync = parsed.isWordSynced || cleanLines.any { it.words.isNotEmpty() }
+                    collected.add(
+                        LyricsCandidate(
+                            id = "lyricsplus_${mirror.hashCode()}_${hyp.label}_s",
+                            source = "lyricsplus",
+                            artist = candArtist,
+                            title = candTitle,
+                            durationSec = candDur,
+                            synced = true,
+                            syncedLyrics = formatLinesAsLrc(cleanLines),
+                            plainLyrics = cleanLines.joinToString("\n") { it.text },
+                            lines = cleanLines,
+                            score = eval.score + (if (hasWordSync) 20f else 11f),
+                            titleSimilarity = eval.titleSim,
+                            artistSimilarity = eval.artistSim
+                        )
+                    )
+                    return true
+                } else if (parsed.plainText.length >= 24) {
+                    collected.add(
+                        LyricsCandidate(
+                            id = "lyricsplus_${mirror.hashCode()}_${hyp.label}_p",
+                            source = "lyricsplus",
+                            artist = candArtist,
+                            title = candTitle,
+                            durationSec = candDur,
+                            synced = false,
+                            syncedLyrics = "",
+                            plainLyrics = parsed.plainText,
+                            lines = emptyList(),
+                            score = eval.score - 2f,
+                            titleSimilarity = eval.titleSim,
+                            artistSimilarity = eval.artistSim
+                        )
+                    )
+                    return true
+                }
+            }
+            return false
+        }
+
         try {
-            for (hyp in plan.hypotheses.take(if (diagCap) 1 else 2)) {
+            val hypsToTry = plan.hypotheses.take(if (diagCap) 1 else 3)
+            for (hyp in hypsToTry) {
                 if (hyp.title.isBlank()) continue
-                val baseParams = buildString {
+                val strictParams = buildString {
                     append("title=").append(urlEncode(hyp.title))
                     if (hyp.artist.isNotBlank()) {
                         append("&artist=").append(urlEncode(hyp.artist))
@@ -1718,80 +1936,18 @@ object LyricsCatalogResolver {
                     }
                     append("&source=apple,lyricsplus,musixmatch,spotify,musixmatch-word")
                 }
-
-                for ((mirrorIdx, mirror) in LYRICSPLUS_MIRRORS.withIndex()) {
-                    val res = BridgeHttpClient.getTextDetailed(
-                        url = "$mirror/v2/lyrics/get?$baseParams",
-                        useCatalogClient = true,
-                        headers = headers,
-                        maxRetries = 0,
-                        customCallTimeoutMs = if (diagCap) 3000L else 4500L,
-                        ignoreCooldown = ignoreCooldown || mirrorIdx > 0
-                    )
-                    probeTrace?.recordResult(res.httpCode, res.errorLabel)
-                    if (res.httpCode == 403 || res.httpCode == 429) {
-                        lastNote = res.errorLabel ?: "HTTP ${res.httpCode}"
-                        continue
-                    }
-                    if (res.isCooldown || res.errorLabel != null) {
-                        lastNote = res.errorLabel ?: lastNote
-                        continue
-                    }
-                    val body = res.body ?: continue
-                    val parsed = parseLyricsPlusJson(body) ?: continue
-                    val candArtist = parsed.artist.ifBlank { hyp.artist }
-                    val candTitle = parsed.title.ifBlank { hyp.title }
-                    val candDur = parsed.durationSec
-                    val eval = evaluateCandidateMetadata(
-                        plan = plan,
-                        trackDurationSec = trackDurationSec,
-                        candidateArtist = candArtist,
-                        candidateTitle = candTitle,
-                        candidateDurationSec = candDur,
-                        requireStrictNoDurationThresholds = false
-                    ) ?: continue
-
-                    val cleanLines = stripCreditMetaLinesIfBodyExists(parsed.lines)
-                    if (cleanLines.size >= MIN_SYNCED_LINES) {
-                        val hasWordSync = parsed.isWordSynced || cleanLines.any { it.words.isNotEmpty() }
-                        collected.add(
-                            LyricsCandidate(
-                                id = "lyricsplus_${mirror.hashCode()}_${hyp.label}_s",
-                                source = "lyricsplus",
-                                artist = candArtist,
-                                title = candTitle,
-                                durationSec = candDur,
-                                synced = true,
-                                syncedLyrics = formatLinesAsLrc(cleanLines),
-                                plainLyrics = cleanLines.joinToString("\n") { it.text },
-                                lines = cleanLines,
-                                score = eval.score + (if (hasWordSync) 20f else 11f),
-                                titleSimilarity = eval.titleSim,
-                                artistSimilarity = eval.artistSim
-                            )
-                        )
-                        break
-                    } else if (parsed.plainText.length >= 24) {
-                        collected.add(
-                            LyricsCandidate(
-                                id = "lyricsplus_${mirror.hashCode()}_${hyp.label}_p",
-                                source = "lyricsplus",
-                                artist = candArtist,
-                                title = candTitle,
-                                durationSec = candDur,
-                                synced = false,
-                                syncedLyrics = "",
-                                plainLyrics = parsed.plainText,
-                                lines = emptyList(),
-                                score = eval.score - 2f,
-                                titleSimilarity = eval.titleSim,
-                                artistSimilarity = eval.artistSim
-                            )
-                        )
-                        break
-                    }
+                if (queryMirrorSet(strictParams, hyp, relaxedDuration = false)) {
+                    if (collected.any { it.synced }) break
                 }
-                if (collected.any { it.synced }) break
+            }
+
+            // Fallback without album & duration when SoundCloud tags or duration prevented an exact hit
+            if (!diagCap && collected.isEmpty()) {
+                val primaryHyp = hypsToTry.firstOrNull { it.title.isNotBlank() && it.artist.isNotBlank() }
+                if (primaryHyp != null && (plan.rawAlbum.isNotBlank() || trackDurationSec > 0)) {
+                    val looseParams = "title=${urlEncode(primaryHyp.title)}&artist=${urlEncode(primaryHyp.artist)}&source=apple,lyricsplus,musixmatch,spotify,musixmatch-word"
+                    queryMirrorSet(looseParams, primaryHyp, relaxedDuration = true)
+                }
             }
         } catch (t: Throwable) {
             lastNote = t.javaClass.simpleName
@@ -1829,7 +1985,7 @@ object LyricsCatalogResolver {
         val diagCap = probeTrace != null
 
         try {
-            for (hyp in plan.hypotheses.take(if (diagCap) 1 else 2)) {
+            for (hyp in plan.hypotheses.take(if (diagCap) 1 else 3)) {
                 if (hyp.artist.isBlank() || hyp.title.isBlank()) continue
                 val eval = evaluateCandidateMetadata(
                     plan = plan,
@@ -1942,13 +2098,58 @@ object LyricsCatalogResolver {
         class MegaPreMatch(
             val item: MegalobizSearchItem,
             val eval: MatchEvaluation,
-            val rankScore: Float
+            val rankScore: Float,
+            val fromFallbackPass: Boolean
         )
 
         val preMatches = mutableListOf<MegaPreMatch>()
         val seenIds = hashSetOf<String>()
+        val searchTimeoutMs = if (diagCap) 2200L else 4500L
+
+        fun runMegalobizSearch(searchUrl: String, maxDurationDiff: Int, isFallbackPass: Boolean): Boolean {
+            val res = BridgeHttpClient.getTextDetailed(
+                url = searchUrl,
+                useCatalogClient = true,
+                headers = headers,
+                maxRetries = 0,
+                customCallTimeoutMs = searchTimeoutMs,
+                ignoreCooldown = ignoreCooldown
+            )
+            probeTrace?.recordResult(res.httpCode, res.errorLabel)
+            if (res.isCooldown || res.httpCode == 403 || res.httpCode == 429) {
+                statuses["Megalobiz"] = res.errorLabel ?: "HTTP ${res.httpCode}"
+                return false
+            }
+            if (res.errorLabel != null) {
+                lastNote = res.errorLabel
+                return true
+            }
+            val body = res.body ?: return true
+            for (item in parseMegalobizSearchJson(body)) {
+                val dedupKey = item.id.ifBlank { item.lrcUrl }
+                if (!seenIds.add(dedupKey)) continue
+                val effectiveMaxDiff = if (isPlaceholderArtist(item.artist)) maxOf(maxDurationDiff, 25) else maxDurationDiff
+                if (trackDurationSec > 0 && item.durationSec == 0 && item.durationDiff != null && abs(item.durationDiff) > effectiveMaxDiff) {
+                    continue
+                }
+                val eval = evaluateCandidateWithSplitFallback(
+                    plan = plan,
+                    trackDurationSec = trackDurationSec,
+                    candidateArtist = item.artist,
+                    candidateTitle = item.title,
+                    candidateDurationSec = item.durationSec,
+                    requireStrictNoDurationThresholds = false,
+                    maxDurationDiffSec = effectiveMaxDiff
+                ) ?: continue
+                val syncBonus = if (item.sync) 30f else -25f
+                val apiScoreBonus = item.apiScore.toFloat().coerceIn(0f, 100f) * 0.25f
+                preMatches.add(MegaPreMatch(item, eval, eval.score + syncBonus + apiScoreBonus, isFallbackPass))
+            }
+            return true
+        }
 
         try {
+            // 1. Exact search: ?title={title}&artist={artist}&limit=10 (+ &duration={durationSec} if known)
             for (hyp in plan.hypotheses.take(if (diagCap) 1 else 3)) {
                 if (hyp.title.isBlank()) continue
                 val searchUrl = buildString {
@@ -1961,43 +2162,31 @@ object LyricsCatalogResolver {
                         append("&duration=").append(trackDurationSec)
                     }
                 }
-                val res = BridgeHttpClient.getTextDetailed(
-                    url = searchUrl,
-                    useCatalogClient = true,
-                    headers = headers,
-                    maxRetries = 0,
-                    customCallTimeoutMs = if (diagCap) 3500L else 4500L,
-                    ignoreCooldown = ignoreCooldown
-                )
-                probeTrace?.recordResult(res.httpCode, res.errorLabel)
-                if (res.isCooldown || res.httpCode == 403 || res.httpCode == 429) {
-                    statuses["Megalobiz"] = res.errorLabel ?: "HTTP ${res.httpCode}"
+                if (!runMegalobizSearch(searchUrl, maxDurationDiff = 15, isFallbackPass = false)) {
                     return emptyList()
                 }
-                if (res.errorLabel != null) {
-                    lastNote = res.errorLabel
-                    continue
-                }
-                val body = res.body ?: continue
-                for (item in parseMegalobizSearchJson(body)) {
-                    val dedupKey = item.id.ifBlank { item.lrcUrl }
-                    if (!seenIds.add(dedupKey)) continue
-                    if (trackDurationSec > 0 && item.durationSec == 0 && item.durationDiff != null && abs(item.durationDiff) > 15) {
-                        continue
-                    }
-                    val eval = evaluateCandidateMetadata(
-                        plan = plan,
-                        trackDurationSec = trackDurationSec,
-                        candidateArtist = item.artist,
-                        candidateTitle = item.title,
-                        candidateDurationSec = item.durationSec,
-                        requireStrictNoDurationThresholds = false
-                    ) ?: continue
-                    val syncBonus = if (item.sync) 30f else -25f
-                    val apiScoreBonus = item.apiScore.toFloat().coerceIn(0f, 100f) * 0.25f
-                    preMatches.add(MegaPreMatch(item, eval, eval.score + syncBonus + apiScoreBonus))
-                }
                 if (preMatches.any { it.item.sync } || (diagCap && preMatches.isNotEmpty())) break
+            }
+
+            // 2. Fallback free-text search: ?q={artist} {title}&limit=10 (NO artist=, NO duration=)
+            // Covers Megalobiz entries with artist="Unknown artist", title="Artist - Title", or drifted duration
+            if (preMatches.isEmpty()) {
+                val freeQueries = buildList {
+                    for (hyp in plan.hypotheses.take(if (diagCap) 1 else 2)) {
+                        val combined = "${hyp.artist} ${hyp.title}".trim()
+                        if (combined.isNotBlank()) add(combined)
+                    }
+                    if (!diagCap) {
+                        extractFallbackTitleQueries(plan).take(1).forEach { add(it) }
+                    }
+                }.distinct()
+                for (q in freeQueries) {
+                    val freeUrl = "https://api.megalobiz.com/api/public/v1/search?q=${urlEncode(q)}&limit=10"
+                    if (!runMegalobizSearch(freeUrl, maxDurationDiff = 25, isFallbackPass = true)) {
+                        return emptyList()
+                    }
+                    if (preMatches.isNotEmpty()) break
+                }
             }
 
             for (match in preMatches.sortedByDescending { it.rankScore }.take(if (diagCap) 1 else 2)) {
@@ -2015,7 +2204,7 @@ object LyricsCatalogResolver {
                     useCatalogClient = true,
                     headers = headers,
                     maxRetries = 0,
-                    customCallTimeoutMs = if (diagCap) 3500L else 4500L,
+                    customCallTimeoutMs = searchTimeoutMs,
                     ignoreCooldown = ignoreCooldown
                 )
                 probeTrace?.recordResult(lrcRes.httpCode, lrcRes.errorLabel)
@@ -2030,17 +2219,21 @@ object LyricsCatalogResolver {
                 val lrcBody = lrcRes.body ?: continue
                 val payload = parseMegalobizLrcJson(lrcBody) ?: continue
 
-                val resolvedArtist = item.artist.ifBlank { payload.artist }.ifBlank { match.eval.bestHypothesis.artist }
+                val resolvedArtist = item.artist.takeUnless { isPlaceholderArtist(it) }
+                    ?: payload.artist.takeUnless { isPlaceholderArtist(it) }
+                    ?: match.eval.bestHypothesis.artist
                 val resolvedTitle = item.title.ifBlank { payload.title }.ifBlank { match.eval.bestHypothesis.title }
                 val resolvedDuration = item.durationSec.takeIf { it > 0 } ?: payload.durationSec
+                val maxDurCheck = if (match.fromFallbackPass || isPlaceholderArtist(item.artist)) 25 else 15
                 val finalEval = if (item.durationSec == 0 && resolvedDuration > 0) {
-                    evaluateCandidateMetadata(
+                    evaluateCandidateWithSplitFallback(
                         plan = plan,
                         trackDurationSec = trackDurationSec,
-                        candidateArtist = resolvedArtist,
+                        candidateArtist = if (isPlaceholderArtist(item.artist)) resolvedArtist else item.artist,
                         candidateTitle = resolvedTitle,
                         candidateDurationSec = resolvedDuration,
-                        requireStrictNoDurationThresholds = false
+                        requireStrictNoDurationThresholds = false,
+                        maxDurationDiffSec = maxDurCheck
                     ) ?: continue
                 } else {
                     match.eval
@@ -2120,7 +2313,7 @@ object LyricsCatalogResolver {
         val diagCap = probeTrace != null
 
         try {
-            for (hyp in plan.hypotheses.take(if (diagCap) 1 else 2)) {
+            for (hyp in plan.hypotheses.take(if (diagCap) 1 else 3)) {
                 if (hyp.artist.isBlank() || hyp.title.isBlank()) continue
                 val eval = evaluateCandidateMetadata(
                     plan = plan,
@@ -2345,7 +2538,7 @@ object LyricsCatalogResolver {
                     return false
                 }
                 val body = res.body ?: return false
-                val sections = runCatching { JSONObject(body).optJSONObject("response")?.optJSONArray("sections") }.getOrNull() ?: return false
+                val sections = parseCompatJsonObject(body)?.optJSONObject("response")?.optJSONArray("sections") ?: return false
                 for (s in 0 until sections.length()) {
                     val sec = sections.optJSONObject(s) ?: continue
                     val type = sec.optString("type")
@@ -2356,7 +2549,7 @@ object LyricsCatalogResolver {
                         val hitTitle = hitResult.optString("title").trim()
                         val hitArtist = hitResult.optString("artist_names").trim()
                             .ifBlank { hitResult.optJSONObject("primary_artist")?.optString("name").orEmpty().trim() }
-                        val eval = evaluateCandidateMetadata(
+                        val eval = evaluateCandidateWithSplitFallback(
                             plan = plan,
                             trackDurationSec = trackDurationSec,
                             candidateArtist = hitArtist,
@@ -2419,10 +2612,12 @@ object LyricsCatalogResolver {
             }
 
             // Pure-title Genius fallback if artist-prefixed queries returned 0 matches
-            if (!diagCap && !shouldStop && collected.isEmpty() && plan.cleanTitle.isNotBlank() &&
-                queriesToRun.none { it.equals(plan.cleanTitle, ignoreCase = true) }
-            ) {
-                searchGeniusQuery(plan.cleanTitle)
+            if (!diagCap && !shouldStop && collected.isEmpty()) {
+                for (fallbackTitle in extractFallbackTitleQueries(plan).take(2)) {
+                    if (queriesToRun.none { it.equals(fallbackTitle, ignoreCase = true) }) {
+                        if (searchGeniusQuery(fallbackTitle) || collected.isNotEmpty()) break
+                    }
+                }
             }
         } catch (t: Throwable) {
             lastNote = t.javaClass.simpleName
@@ -2497,7 +2692,7 @@ object LyricsCatalogResolver {
         val triedUrls = hashSetOf<String>()
 
         try {
-            for (hyp in plan.hypotheses.take(if (diagCap) 1 else 3)) {
+            for (hyp in plan.hypotheses.take(if (diagCap) 1 else 4)) {
                 val songUrl = buildAzLyricsDirectUrl(hyp.artist, hyp.title) ?: continue
                 if (!triedUrls.add(songUrl)) continue
 
@@ -2628,7 +2823,7 @@ object LyricsCatalogResolver {
                 return MusixmatchTokenAttempt(null, tokenRes.httpCode, 0, tokenRes.errorLabel)
             }
             val body = tokenRes.body ?: return MusixmatchTokenAttempt(null, tokenRes.httpCode, 0, "Empty token response")
-            val json = runCatching { JSONObject(body) }.getOrNull()
+            val json = parseCompatJsonObject(body)
                 ?: return MusixmatchTokenAttempt(null, tokenRes.httpCode, 0, "Invalid token JSON")
             val msg = json.optJSONObject("message")
             val apiStatus = msg?.optJSONObject("header")?.optInt("status_code", 0) ?: 0
@@ -2709,14 +2904,13 @@ object LyricsCatalogResolver {
                 return emptyList()
             }
 
-            for (hyp in plan.hypotheses.take(if (diagCap) 1 else 2)) {
-                if (hyp.title.isBlank()) continue
+            fun runMacroQuery(hyp: LyricsHypothesis, includeDuration: Boolean): Boolean {
                 var retriedAuthForHyp = false
                 while (true) {
-                    val durQuery = if (trackDurationSec > 0) "&q_duration=$trackDurationSec" else ""
+                    val durQuery = if (includeDuration && trackDurationSec > 0) "&q_duration=$trackDurationSec" else ""
                     val url = "https://apic-desktop.musixmatch.com/ws/1.1/macro.subtitles.get" +
                         "?format=json&namespace=lyrics_richsynched&subtitle_format=lrc" +
-                        "&app_id=$MUSIXMATCH_APP_ID&f_subtitle_length_max_deviation=15" +
+                        "&app_id=$MUSIXMATCH_APP_ID&f_subtitle_length_max_deviation=20" +
                         "&q_track=${urlEncode(hyp.title)}&q_artist=${urlEncode(hyp.artist)}" +
                         "$durQuery&usertoken=${urlEncode(activeToken!!)}&t=${System.currentTimeMillis()}"
 
@@ -2751,22 +2945,22 @@ object LyricsCatalogResolver {
                         } else {
                             probeTrace?.hadBlockSignal = true
                             statuses["Musixmatch"] = "HTTP 403 (блок WAF/CAPTCHA)"
-                            return collected
+                            return false
                         }
                     }
 
                     if (isAuthOrWaf) {
                         probeTrace?.hadBlockSignal = true
                         statuses["Musixmatch"] = "HTTP 403 (блок WAF/CAPTCHA)"
-                        return collected
+                        return false
                     }
                     if (res.isCooldown || res.httpCode == 429) {
                         statuses["Musixmatch"] = res.errorLabel ?: "HTTP ${res.httpCode}"
-                        return collected
+                        return false
                     }
                     if (res.errorLabel != null) {
                         lastNote = res.errorLabel
-                        break
+                        return true
                     }
                     if (rawMxmBody != null && bodyJson != null) {
                         val candidate = parseMusixmatchMacroResponse(rawMxmBody, plan, trackDurationSec, hyp)
@@ -2774,9 +2968,24 @@ object LyricsCatalogResolver {
                             collected.add(candidate)
                         }
                     }
-                    break
+                    return true
                 }
-                if (collected.any { it.synced }) break
+            }
+
+            val hypsToTry = plan.hypotheses.take(if (diagCap) 1 else 3)
+            var keepGoing = true
+            for (hyp in hypsToTry) {
+                if (hyp.title.isBlank()) continue
+                keepGoing = runMacroQuery(hyp, includeDuration = true)
+                if (!keepGoing || collected.any { it.synced }) break
+            }
+
+            // Fallback without q_duration when SoundCloud duration differs or isn't indexed on Musixmatch
+            if (keepGoing && !diagCap && collected.isEmpty() && trackDurationSec > 0) {
+                val primaryHyp = hypsToTry.firstOrNull { it.title.isNotBlank() }
+                if (primaryHyp != null) {
+                    runMacroQuery(primaryHyp, includeDuration = false)
+                }
             }
         } catch (t: Throwable) {
             lastNote = t.javaClass.simpleName
@@ -2809,7 +3018,7 @@ object LyricsCatalogResolver {
         var lastNote = "200 (0 совп.)"
         val diagCap = probeTrace != null
         try {
-            for (hyp in plan.hypotheses.take(if (diagCap) 1 else 2)) {
+            for (hyp in plan.hypotheses.take(if (diagCap) 1 else 4)) {
                 if (hyp.artist.isBlank() || hyp.title.isBlank()) continue
                 // Require strict no-duration thresholds before hitting or accepting
                 val eval = evaluateCandidateMetadata(
@@ -2839,7 +3048,7 @@ object LyricsCatalogResolver {
                     continue
                 }
                 val body = res.body ?: continue
-                val lyrics = runCatching { JSONObject(body).optString("lyrics").trim() }.getOrNull().orEmpty()
+                val lyrics = parseCompatJsonObject(body)?.optString("lyrics")?.trim().orEmpty()
                 if (lyrics.length >= 24) {
                     statuses["Lyrics.ovh"] = "200 (1 plain)"
                     return listOf(
@@ -3804,13 +4013,14 @@ object LyricsCatalogResolver {
         val candDuration = trackObj?.optInt("track_length", 0)?.coerceAtLeast(0) ?: 0
         val trackId = trackObj?.optLong("track_id", 0L)?.takeIf { it > 0L } ?: (candArtist + candTitle).hashCode().toLong()
 
-        val eval = evaluateCandidateMetadata(
+        val eval = evaluateCandidateWithSplitFallback(
             plan = plan,
             trackDurationSec = trackDurationSec,
             candidateArtist = candArtist,
             candidateTitle = candTitle,
             candidateDurationSec = candDuration,
-            requireStrictNoDurationThresholds = candDuration == 0
+            requireStrictNoDurationThresholds = candDuration == 0,
+            maxDurationDiffSec = 20
         ) ?: return null
 
         // 1. Word-synced richsync
@@ -4023,10 +4233,22 @@ object LyricsCatalogResolver {
     private class MapJsonObj(private val map: Map<*, *>) : CompatJsonObj {
         override fun has(key: String) = map.containsKey(key) && map[key] != null
         override fun optString(key: String) = (map[key] as? String) ?: (map[key]?.toString() ?: "")
-        override fun optInt(key: String, fallback: Int) = (map[key] as? Number)?.toInt() ?: fallback
-        override fun optLong(key: String, fallback: Long) = (map[key] as? Number)?.toLong() ?: fallback
-        override fun optDouble(key: String, fallback: Double) = (map[key] as? Number)?.toDouble() ?: fallback
-        override fun optBoolean(key: String, fallback: Boolean) = (map[key] as? Boolean) ?: fallback
+        override fun optInt(key: String, fallback: Int) = (map[key] as? Number)?.toInt()
+            ?: (map[key] as? String)?.trim()?.toIntOrNull() ?: fallback
+        override fun optLong(key: String, fallback: Long) = (map[key] as? Number)?.toLong()
+            ?: (map[key] as? String)?.trim()?.toLongOrNull() ?: fallback
+        override fun optDouble(key: String, fallback: Double) = (map[key] as? Number)?.toDouble()
+            ?: (map[key] as? String)?.trim()?.toDoubleOrNull() ?: fallback
+        override fun optBoolean(key: String, fallback: Boolean): Boolean = when (val v = map[key]) {
+            is Boolean -> v
+            is Number -> v.toInt() != 0
+            is String -> when (v.trim().lowercase(Locale.US)) {
+                "true", "1" -> true
+                "false", "0" -> false
+                else -> fallback
+            }
+            else -> fallback
+        }
         override fun optJSONObject(key: String) = (map[key] as? Map<*, *>)?.let { MapJsonObj(it) }
         override fun optJSONArray(key: String) = (map[key] as? List<*>)?.let { ListJsonArr(it) }
     }

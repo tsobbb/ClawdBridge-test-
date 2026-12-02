@@ -367,4 +367,140 @@ class LyricsProvidersUpdatedTest {
         assertFalse(lrcOnlyPayload.cleanLrc.contains("[ti:"))
         assertFalse(lrcOnlyPayload.cleanLrc.contains("[ar:"))
     }
+
+    @Test
+    fun `Megalobiz matches Unknown artist entries with embedded Artist - Title and drifted duration while rejecting wrong songs`() {
+        val searchJson = """
+            {
+              "results": [
+                {
+                  "id": "55001",
+                  "title": "The Weeknd - Blinding Lights",
+                  "artist": "Unknown artist",
+                  "duration": 222,
+                  "sync": true,
+                  "score": 88.0,
+                  "lrc_url": "/api/public/v1/lrc/55001"
+                },
+                {
+                  "id": "55002",
+                  "title": "The Weeknd Blinding Lights",
+                  "artist": "",
+                  "duration": 220,
+                  "sync": true,
+                  "score": 75.0,
+                  "lrc_url": "/api/public/v1/lrc/55002"
+                },
+                {
+                  "id": "55003",
+                  "title": "The Weeknd - Starboy",
+                  "artist": "Unknown artist",
+                  "duration": 200,
+                  "sync": true,
+                  "score": 95.0,
+                  "lrc_url": "/api/public/v1/lrc/55003"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val items = LyricsCatalogResolver.parseMegalobizSearchJson(searchJson)
+        assertEquals(3, items.size)
+
+        val plan = LyricsCatalogResolver.buildQueryPlan("The Weeknd", "Blinding Lights")
+
+        val evalDash = LyricsCatalogResolver.evaluateCandidateWithSplitFallback(
+            plan = plan,
+            trackDurationSec = 200,
+            candidateArtist = items[0].artist,
+            candidateTitle = items[0].title,
+            candidateDurationSec = items[0].durationSec,
+            requireStrictNoDurationThresholds = false,
+            maxDurationDiffSec = 25
+        )
+        assertNotNull("Unknown artist + 'The Weeknd - Blinding Lights' with 22s diff must match", evalDash)
+        assertTrue(evalDash!!.accepted)
+
+        val evalCombined = LyricsCatalogResolver.evaluateCandidateWithSplitFallback(
+            plan = plan,
+            trackDurationSec = 200,
+            candidateArtist = items[1].artist,
+            candidateTitle = items[1].title,
+            candidateDurationSec = items[1].durationSec,
+            requireStrictNoDurationThresholds = false,
+            maxDurationDiffSec = 25
+        )
+        assertNotNull("Blank artist + 'The Weeknd Blinding Lights' must match", evalCombined)
+        assertTrue(evalCombined!!.accepted)
+
+        val evalWrongSong = LyricsCatalogResolver.evaluateCandidateWithSplitFallback(
+            plan = plan,
+            trackDurationSec = 200,
+            candidateArtist = items[2].artist,
+            candidateTitle = items[2].title,
+            candidateDurationSec = items[2].durationSec,
+            requireStrictNoDurationThresholds = false,
+            maxDurationDiffSec = 25
+        )
+        assertNull("Unknown artist + wrong song 'The Weeknd - Starboy' must be rejected", evalWrongSong)
+    }
+
+    @Test
+    fun `SoundCloud junk cleanup handles ft, w slash, prod by, Artist - Title, modifiers, and fallback duration tolerance`() {
+        val scPlan = LyricsCatalogResolver.buildQueryPlan(
+            rawArtist = "Playboi Carti ft. Travis Scott",
+            rawTitle = "Playboi Carti - FE!N /w Travis Scott (Official Audio) [Lyrics] prod. by Jahaan Sweet"
+        )
+        assertEquals("Playboi Carti", scPlan.cleanArtist)
+        assertTrue(scPlan.featArtists.any { it.equals("Travis Scott", ignoreCase = true) })
+        assertTrue(
+            "H2(L-R) should contain clean artist and clean title without /w or prod. by",
+            scPlan.hypotheses.any {
+                it.label == "H2(L-R)" &&
+                    it.artist.equals("Playboi Carti", ignoreCase = true) &&
+                    it.title.equals("FE!N", ignoreCase = true)
+            }
+        )
+        assertTrue(
+            "H1 hypothesis must remain reachable within top 3 even when H2 splits exist",
+            scPlan.hypotheses.take(3).any { !it.isSplitHypothesis && it.artist.equals("Playboi Carti", ignoreCase = true) }
+        )
+
+        // Ensure original remix/slowed modifier is preserved in plan.originalModifiers while cleanTitle strips paren noise
+        val slowedPlan = LyricsCatalogResolver.buildQueryPlan(
+            rawArtist = "The Weeknd",
+            rawTitle = "Blinding Lights (Slowed + Reverb) [Lyrics]"
+        )
+        assertTrue("slowed" in slowedPlan.originalModifiers)
+        assertTrue("reverb" in slowedPlan.originalModifiers)
+        assertEquals("Blinding Lights", slowedPlan.cleanTitle)
+        assertEquals(
+            "https://www.azlyrics.com/lyrics/weeknd/blindinglights.html",
+            LyricsCatalogResolver.buildAzLyricsDirectUrl(slowedPlan.cleanArtist, slowedPlan.cleanTitle)
+        )
+
+        // Default strict 15s rejects 18s diff, whereas fallback 20s accepts it cleanly
+        val strictEval = LyricsCatalogResolver.evaluateCandidateWithSplitFallback(
+            plan = scPlan,
+            trackDurationSec = 191,
+            candidateArtist = "Playboi Carti",
+            candidateTitle = "FE!N",
+            candidateDurationSec = 209,
+            requireStrictNoDurationThresholds = false
+        )
+        assertNull("Default 15s threshold must reject 18s diff", strictEval)
+
+        val fallbackEval = LyricsCatalogResolver.evaluateCandidateWithSplitFallback(
+            plan = scPlan,
+            trackDurationSec = 191,
+            candidateArtist = "Various Artists",
+            candidateTitle = "Playboi Carti - FE!N",
+            candidateDurationSec = 209,
+            requireStrictNoDurationThresholds = false,
+            maxDurationDiffSec = 20
+        )
+        assertNotNull("Fallback 20s tolerance + split title must accept embedded 'Artist - Title'", fallbackEval)
+        assertTrue(fallbackEval!!.accepted)
+    }
 }
+
