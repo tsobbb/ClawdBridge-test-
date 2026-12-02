@@ -221,7 +221,8 @@ object BridgeHttpClient {
         val httpCode: Int,
         val body: String?,
         val errorLabel: String? = null,
-        val isCooldown: Boolean = false
+        val isCooldown: Boolean = false,
+        val retryAfterSeconds: Long? = null
     )
 
     fun getTextDetailed(
@@ -257,13 +258,24 @@ object BridgeHttpClient {
                     if (code == 403 || code == 429) {
                         val serverHeader = response.header("Server").orEmpty()
                         val cfRay = response.header("CF-RAY")
+                        val retryAfterRaw = response.header("Retry-After")?.trim()
+                        val retryAfterSec = retryAfterRaw?.toDoubleOrNull()?.let {
+                            if (it > 0.0) kotlin.math.ceil(it).toLong() else null
+                        }
                         val label = when {
                             code == 403 && (serverHeader.contains("cloudflare", ignoreCase = true) || cfRay != null) ->
                                 "HTTP 403 Cloudflare"
+                            code == 429 && !retryAfterRaw.isNullOrBlank() ->
+                                "HTTP 429 (Retry-After: $retryAfterRaw)"
                             code == 429 -> "HTTP 429"
                             else -> "HTTP $code"
                         }
-                        return DetailedTextResult(httpCode = code, body = null, errorLabel = label)
+                        return DetailedTextResult(
+                            httpCode = code,
+                            body = null,
+                            errorLabel = label,
+                            retryAfterSeconds = retryAfterSec
+                        )
                     }
                     if (code in 500..599 && attempt < attempts - 1) {
                         lastErrorLabel = "HTTP $code"

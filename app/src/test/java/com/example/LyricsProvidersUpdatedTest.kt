@@ -270,5 +270,101 @@ class LyricsProvidersUpdatedTest {
         assertEquals(NetworkCategory.BETTERLYRICS, HostCooldownGuard.resolveCategory("lyrics-api.binimum.org"))
         assertEquals(NetworkCategory.UNISON, HostCooldownGuard.resolveCategory("unison.betterlyrics.org"))
         assertEquals(NetworkCategory.UNISON, HostCooldownGuard.resolveCategory("unison.boidu.dev"))
+        assertEquals(NetworkCategory.MEGALOBIZ, HostCooldownGuard.resolveCategory("api.megalobiz.com"))
+
+        val nowMs = 5_000_000L
+        val retryUntil = HostCooldownGuard.computeCooldownUntilMs(
+            httpCode = 429,
+            retryAfterHeader = "45",
+            rateLimitRemainingHeader = null,
+            rateLimitResetHeader = null,
+            nowMs = nowMs,
+            category = NetworkCategory.MEGALOBIZ
+        )
+        assertEquals(nowMs + 45_000L, retryUntil)
+    }
+
+    @Test
+    fun `Megalobiz public API search and lrc JSON parsers handle results, lines array, lrc field, and service tag cleanup`() {
+        val searchJson = """
+            {
+              "results": [
+                {
+                  "id": 98765,
+                  "title": "Blinding Lights",
+                  "artist": "The Weeknd",
+                  "duration": 200,
+                  "duration_diff": 0,
+                  "sync": true,
+                  "score": 96.5,
+                  "url": "https://www.megalobiz.com/lrc/maker/Blinding+Lights.98765",
+                  "lrc_url": "/api/public/v1/lrc/98765"
+                },
+                {
+                  "id": "11122",
+                  "title": "Blinding Lights (Remix)",
+                  "artist": "The Weeknd",
+                  "duration": 215,
+                  "duration_diff": 15,
+                  "sync": false,
+                  "score": 60.0,
+                  "url": "https://www.megalobiz.com/lrc/maker/Blinding+Lights+Remix.11122",
+                  "lrc_url": "https://api.megalobiz.com/api/public/v1/lrc/11122"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val searchItems = LyricsCatalogResolver.parseMegalobizSearchJson(searchJson)
+        assertEquals(2, searchItems.size)
+        assertEquals("98765", searchItems[0].id)
+        assertEquals("Blinding Lights", searchItems[0].title)
+        assertEquals("The Weeknd", searchItems[0].artist)
+        assertEquals(200, searchItems[0].durationSec)
+        assertEquals(0, searchItems[0].durationDiff)
+        assertTrue(searchItems[0].sync)
+        assertEquals(96.5, searchItems[0].apiScore, 0.01)
+        assertEquals("/api/public/v1/lrc/98765", searchItems[0].lrcUrl)
+        assertFalse(searchItems[1].sync)
+
+        val lrcWithLinesJson = """
+            {
+              "id": "98765",
+              "artist": "The Weeknd",
+              "title": "Blinding Lights",
+              "lrc": "[ar:The Weeknd]\n[ti:Blinding Lights]\n[length:03:20]\n[00:12.34]I've been tryna call\n[00:16.50]I've been on my own for long enough\n[00:20.80]Maybe you can show me how to love",
+              "lines": [
+                { "time_ms": 0, "text": "[ar:The Weeknd]" },
+                { "time_ms": 0, "text": "[ti:Blinding Lights]" },
+                { "time_ms": 12340, "text": "I've been tryna call" },
+                { "time_ms": 16500, "text": "I've been on my own for long enough" },
+                { "time_ms": 20800, "text": "Maybe you can show me how to love" }
+              ]
+            }
+        """.trimIndent()
+
+        val payload = LyricsCatalogResolver.parseMegalobizLrcJson(lrcWithLinesJson)
+        assertNotNull(payload)
+        assertEquals(3, payload!!.lines.size)
+        assertEquals(12_340L, payload.lines[0].timeMs)
+        assertEquals("I've been tryna call", payload.lines[0].text)
+        assertEquals(16_500L, payload.lines[1].timeMs)
+        assertEquals(20_800L, payload.lines[2].timeMs)
+        assertFalse(payload.cleanLrc.contains("[ar:"))
+        assertFalse(payload.cleanLrc.contains("[ti:"))
+        assertEquals(200, payload.durationSec)
+
+        val lrcOnlyJson = """
+            {
+              "lrc": "[ti:Test Song]\n[ar:Test Artist]\n[00:05.00]First lyric line\n[00:10.00]Second lyric line\n[00:15.00]Third lyric line"
+            }
+        """.trimIndent()
+        val lrcOnlyPayload = LyricsCatalogResolver.parseMegalobizLrcJson(lrcOnlyJson)
+        assertNotNull(lrcOnlyPayload)
+        assertEquals(3, lrcOnlyPayload!!.lines.size)
+        assertEquals(5_000L, lrcOnlyPayload.lines[0].timeMs)
+        assertEquals("First lyric line", lrcOnlyPayload.lines[0].text)
+        assertFalse(lrcOnlyPayload.cleanLrc.contains("[ti:"))
+        assertFalse(lrcOnlyPayload.cleanLrc.contains("[ar:"))
     }
 }

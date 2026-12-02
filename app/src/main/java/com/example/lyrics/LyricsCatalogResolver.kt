@@ -155,6 +155,7 @@ data class LyricsResult(
 object LyricsCatalogResolver {
 
     private const val LRCLIB_USER_AGENT = "ClawdBridge/3.2 (https://github.com/tsobbb/Clawd-Bridge)"
+    private const val MEGALOBIZ_USER_AGENT = "ClawdBridge/2.3 (https://github.com/tsobbb/ClawdBridge-test-)"
     private const val MAX_CACHE_ENTRIES = 48
     private const val MAX_TOP_CANDIDATES = 5
     private const val MIN_SYNCED_LINES = 3
@@ -1930,37 +1931,40 @@ object LyricsCatalogResolver {
                 return emptyList()
             }
         }
-        val baseHeaders = mapOf(
-            "User-Agent" to BridgeHttpClient.DESKTOP_CHROME_USER_AGENT,
-            "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            "Accept-Language" to "en-US,en;q=0.9",
-            "Referer" to "https://www.megalobiz.com/",
-            "Upgrade-Insecure-Requests" to "1"
+        val headers = mapOf(
+            "User-Agent" to MEGALOBIZ_USER_AGENT,
+            "Accept" to "application/json"
         )
         val collected = mutableListOf<LyricsCandidate>()
         var lastNote = "200 (0 совп.)"
         val diagCap = probeTrace != null
 
         class MegaPreMatch(
-            val path: String,
-            val artist: String,
-            val title: String,
+            val item: MegalobizSearchItem,
             val eval: MatchEvaluation,
-            val searchUrl: String
+            val rankScore: Float
         )
 
         val preMatches = mutableListOf<MegaPreMatch>()
-        val seenPaths = hashSetOf<String>()
+        val seenIds = hashSetOf<String>()
 
         try {
             for (hyp in plan.hypotheses.take(if (diagCap) 1 else 3)) {
-                val query = "${hyp.artist} ${hyp.title}".trim()
-                if (query.isBlank()) continue
-                val searchUrl = "https://www.megalobiz.com/search/all?qry=${urlEncode(query)}"
+                if (hyp.title.isBlank()) continue
+                val searchUrl = buildString {
+                    append("https://api.megalobiz.com/api/public/v1/search?title=")
+                    append(urlEncode(hyp.title))
+                    append("&artist=")
+                    append(urlEncode(hyp.artist))
+                    append("&limit=10")
+                    if (trackDurationSec > 0) {
+                        append("&duration=").append(trackDurationSec)
+                    }
+                }
                 val res = BridgeHttpClient.getTextDetailed(
                     url = searchUrl,
                     useCatalogClient = true,
-                    headers = baseHeaders,
+                    headers = headers,
                     maxRetries = 0,
                     customCallTimeoutMs = if (diagCap) 3500L else 4500L,
                     ignoreCooldown = ignoreCooldown
@@ -1970,110 +1974,110 @@ object LyricsCatalogResolver {
                     statuses["Megalobiz"] = res.errorLabel ?: "HTTP ${res.httpCode}"
                     return emptyList()
                 }
-                if (res.httpCode == 410) {
-                    lastNote = "HTTP 410"
-                    continue
-                }
                 if (res.errorLabel != null) {
                     lastNote = res.errorLabel
                     continue
                 }
-                val html = res.body ?: continue
-                for ((path, linkLabel) in parseMegalobizSearchLinks(html)) {
-                    if (!seenPaths.add(path)) continue
-                    val byPair = Regex("""^(.+?)\s+by\s+(.+)$""", RegexOption.IGNORE_CASE).find(linkLabel)?.let {
-                        it.groupValues[1].trim() to it.groupValues[2].trim()
+                val body = res.body ?: continue
+                for (item in parseMegalobizSearchJson(body)) {
+                    val dedupKey = item.id.ifBlank { item.lrcUrl }
+                    if (!seenIds.add(dedupKey)) continue
+                    if (trackDurationSec > 0 && item.durationSec == 0 && item.durationDiff != null && abs(item.durationDiff) > 15) {
+                        continue
                     }
-                    val pair = splitTitleArtistPair(linkLabel) ?: byPair
-                    val (bestArtist, bestTitle, bestEval) = if (pair != null) {
-                        val (left, right) = pair
-                        val evalLR = evaluateCandidateMetadata(
-                            plan = plan,
-                            trackDurationSec = trackDurationSec,
-                            candidateArtist = left,
-                            candidateTitle = right,
-                            candidateDurationSec = 0,
-                            requireStrictNoDurationThresholds = false
-                        )
-                        val evalRL = evaluateCandidateMetadata(
-                            plan = plan,
-                            trackDurationSec = trackDurationSec,
-                            candidateArtist = right,
-                            candidateTitle = left,
-                            candidateDurationSec = 0,
-                            requireStrictNoDurationThresholds = false
-                        )
-                        if (evalRL != null && (evalLR == null || evalRL.score > evalLR.score)) {
-                            Triple(right, left, evalRL)
-                        } else {
-                            Triple(left, right, evalLR)
-                        }
-                    } else {
-                        val evalSingle = evaluateCandidateMetadata(
-                            plan = plan,
-                            trackDurationSec = trackDurationSec,
-                            candidateArtist = hyp.artist,
-                            candidateTitle = linkLabel,
-                            candidateDurationSec = 0,
-                            requireStrictNoDurationThresholds = true
-                        )
-                        Triple(hyp.artist, linkLabel, evalSingle)
-                    }
-                    if (bestEval != null) {
-                        preMatches.add(MegaPreMatch(path, bestArtist, bestTitle, bestEval, searchUrl))
-                    }
+                    val eval = evaluateCandidateMetadata(
+                        plan = plan,
+                        trackDurationSec = trackDurationSec,
+                        candidateArtist = item.artist,
+                        candidateTitle = item.title,
+                        candidateDurationSec = item.durationSec,
+                        requireStrictNoDurationThresholds = false
+                    ) ?: continue
+                    val syncBonus = if (item.sync) 30f else -25f
+                    val apiScoreBonus = item.apiScore.toFloat().coerceIn(0f, 100f) * 0.25f
+                    preMatches.add(MegaPreMatch(item, eval, eval.score + syncBonus + apiScoreBonus))
                 }
-                if (preMatches.isNotEmpty()) break
+                if (preMatches.any { it.item.sync } || (diagCap && preMatches.isNotEmpty())) break
             }
 
-            for (match in preMatches.sortedByDescending { it.eval.score }.take(if (diagCap) 1 else 2)) {
-                val detailUrl = if (match.path.startsWith("http")) match.path else "https://www.megalobiz.com${match.path}"
-                val detailRes = BridgeHttpClient.getTextDetailed(
-                    url = detailUrl,
+            for (match in preMatches.sortedByDescending { it.rankScore }.take(if (diagCap) 1 else 2)) {
+                val item = match.item
+                val lrcUrl = when {
+                    item.lrcUrl.startsWith("http://", ignoreCase = true) ||
+                        item.lrcUrl.startsWith("https://", ignoreCase = true) -> item.lrcUrl
+                    item.lrcUrl.startsWith("/") -> "https://api.megalobiz.com${item.lrcUrl}"
+                    item.lrcUrl.isNotBlank() -> "https://api.megalobiz.com/${item.lrcUrl}"
+                    item.id.isNotBlank() -> "https://api.megalobiz.com/api/public/v1/lrc/${urlEncode(item.id)}"
+                    else -> continue
+                }
+                val lrcRes = BridgeHttpClient.getTextDetailed(
+                    url = lrcUrl,
                     useCatalogClient = true,
-                    headers = baseHeaders + ("Referer" to match.searchUrl),
+                    headers = headers,
                     maxRetries = 0,
                     customCallTimeoutMs = if (diagCap) 3500L else 4500L,
                     ignoreCooldown = ignoreCooldown
                 )
-                probeTrace?.recordResult(detailRes.httpCode, detailRes.errorLabel)
-                if (detailRes.isCooldown || detailRes.httpCode == 403 || detailRes.httpCode == 429) {
-                    statuses["Megalobiz"] = detailRes.errorLabel ?: "HTTP ${detailRes.httpCode}"
+                probeTrace?.recordResult(lrcRes.httpCode, lrcRes.errorLabel)
+                if (lrcRes.isCooldown || lrcRes.httpCode == 403 || lrcRes.httpCode == 429) {
+                    statuses["Megalobiz"] = lrcRes.errorLabel ?: "HTTP ${lrcRes.httpCode}"
                     break
                 }
-                if (detailRes.httpCode == 410) {
-                    lastNote = "HTTP 410"
+                if (lrcRes.errorLabel != null) {
+                    lastNote = lrcRes.errorLabel
                     continue
                 }
-                val detailHtml = detailRes.body ?: continue
-                val lrcText = extractMegalobizLrc(detailHtml)
-                if (lrcText.isBlank()) continue
+                val lrcBody = lrcRes.body ?: continue
+                val payload = parseMegalobizLrcJson(lrcBody) ?: continue
 
-                // Re-check duration tag [length:MM:SS] if embedded inside Megalobiz LRC
-                val lrcLenSec = extractLrcLengthTagSec(lrcText)
-                val finalEval = evaluateCandidateMetadata(
-                    plan = plan,
-                    trackDurationSec = trackDurationSec,
-                    candidateArtist = extractLrcMetaTag(lrcText, "ar").ifBlank { match.artist },
-                    candidateTitle = extractLrcMetaTag(lrcText, "ti").ifBlank { match.title },
-                    candidateDurationSec = lrcLenSec,
-                    requireStrictNoDurationThresholds = false
-                ) ?: continue
+                val resolvedArtist = item.artist.ifBlank { payload.artist }.ifBlank { match.eval.bestHypothesis.artist }
+                val resolvedTitle = item.title.ifBlank { payload.title }.ifBlank { match.eval.bestHypothesis.title }
+                val resolvedDuration = item.durationSec.takeIf { it > 0 } ?: payload.durationSec
+                val finalEval = if (item.durationSec == 0 && resolvedDuration > 0) {
+                    evaluateCandidateMetadata(
+                        plan = plan,
+                        trackDurationSec = trackDurationSec,
+                        candidateArtist = resolvedArtist,
+                        candidateTitle = resolvedTitle,
+                        candidateDurationSec = resolvedDuration,
+                        requireStrictNoDurationThresholds = false
+                    ) ?: continue
+                } else {
+                    match.eval
+                }
 
-                val parsedLines = stripCreditMetaLinesIfBodyExists(parseLrcLines(lrcText))
-                if (parsedLines.size >= MIN_SYNCED_LINES) {
+                val candId = item.id.ifBlank { lrcUrl.hashCode().toString() }
+                if (payload.lines.size >= MIN_SYNCED_LINES) {
                     collected.add(
                         LyricsCandidate(
-                            id = "megalobiz_${match.path.hashCode()}_s",
+                            id = "megalobiz_${candId}_s",
                             source = "megalobiz",
-                            artist = match.artist.ifBlank { finalEval.bestHypothesis.artist },
-                            title = match.title.ifBlank { finalEval.bestHypothesis.title },
-                            durationSec = lrcLenSec,
+                            artist = resolvedArtist,
+                            title = resolvedTitle,
+                            durationSec = resolvedDuration,
                             synced = true,
-                            syncedLyrics = lrcText,
-                            plainLyrics = parsedLines.joinToString("\n") { it.text },
-                            lines = parsedLines,
-                            score = finalEval.score + 7f,
+                            syncedLyrics = payload.cleanLrc.ifBlank { formatLinesAsLrc(payload.lines) },
+                            plainLyrics = payload.lines.joinToString("\n") { it.text },
+                            lines = payload.lines,
+                            score = finalEval.score + 7f + (item.apiScore.toFloat().coerceIn(0f, 100f) * 0.05f),
+                            titleSimilarity = finalEval.titleSim,
+                            artistSimilarity = finalEval.artistSim
+                        )
+                    )
+                    break
+                } else if (payload.plainLyrics.length >= 24) {
+                    collected.add(
+                        LyricsCandidate(
+                            id = "megalobiz_${candId}_p",
+                            source = "megalobiz",
+                            artist = resolvedArtist,
+                            title = resolvedTitle,
+                            durationSec = resolvedDuration,
+                            synced = false,
+                            syncedLyrics = "",
+                            plainLyrics = payload.plainLyrics,
+                            lines = emptyList(),
+                            score = finalEval.score - 2f,
                             titleSimilarity = finalEval.titleSim,
                             artistSimilarity = finalEval.artistSim
                         )
@@ -2088,6 +2092,7 @@ object LyricsCatalogResolver {
         val syncedCount = collected.count { it.synced }
         statuses["Megalobiz"] = when {
             syncedCount > 0 -> "200 ($syncedCount sync)"
+            collected.isNotEmpty() -> "200 (${collected.size} plain)"
             else -> lastNote
         }
         return collected
@@ -3248,6 +3253,172 @@ object LyricsCatalogResolver {
             artist = metaArtist,
             title = metaTitle,
             durationSec = metaDurationSec
+        )
+    }
+
+    internal data class MegalobizSearchItem(
+        val id: String,
+        val title: String,
+        val artist: String,
+        val durationSec: Int,
+        val durationDiff: Int?,
+        val sync: Boolean,
+        val apiScore: Double,
+        val url: String,
+        val lrcUrl: String
+    )
+
+    internal data class MegalobizLrcPayload(
+        val lines: List<LyricsLine>,
+        val cleanLrc: String,
+        val plainLyrics: String,
+        val artist: String,
+        val title: String,
+        val durationSec: Int
+    )
+
+    private val LRC_SERVICE_TAG_LINE_REGEX = Regex(
+        """(?im)^\s*\[(?:ar|ti|al|au|by|length|offset|re|ve|id)\s*:[^\]]*]\s*$"""
+    )
+    private val LRC_SERVICE_TAG_INLINE_REGEX = Regex(
+        """\[(?:ar|ti|al|au|by|length|offset|re|ve|id)\s*:[^\]]*]""",
+        RegexOption.IGNORE_CASE
+    )
+    private val LRC_TIMESTAMP_PREFIX_REGEX = Regex(
+        """^\s*(?:\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?])+\s*"""
+    )
+
+    internal fun stripMegalobizServiceTags(rawText: String): String {
+        return rawText
+            .removePrefix("\uFEFF")
+            .replace("\r\n", "\n")
+            .lines()
+            .mapNotNull { line ->
+                if (LRC_SERVICE_TAG_LINE_REGEX.matches(line)) return@mapNotNull null
+                val cleaned = LRC_SERVICE_TAG_INLINE_REGEX.replace(line, "").trimEnd()
+                cleaned.takeIf { it.isNotBlank() }
+            }
+            .joinToString("\n")
+            .trim()
+    }
+
+    internal fun parseMegalobizSearchJson(rawBody: String): List<MegalobizSearchItem> {
+        if (rawBody.isBlank()) return emptyList()
+        val root = parseCompatJsonObject(rawBody.trim()) ?: return emptyList()
+        val results = root.optJSONArray("results") ?: return emptyList()
+        val out = mutableListOf<MegalobizSearchItem>()
+        for (i in 0 until results.length()) {
+            val obj = results.optJSONObject(i) ?: continue
+            val id = obj.optString("id").trim()
+            val lrcUrl = obj.optString("lrc_url").trim()
+            if (id.isBlank() && lrcUrl.isBlank()) continue
+            val title = obj.optString("title").trim()
+            val artist = obj.optString("artist").trim()
+            val rawDuration = obj.optDouble("duration", 0.0)
+            val durationSec = if (rawDuration > 0.0) {
+                if (rawDuration > 1200.0) (rawDuration / 1000.0).toInt() else kotlin.math.round(rawDuration).toInt()
+            } else 0
+            val durationDiff = if (obj.has("duration_diff")) {
+                kotlin.math.round(obj.optDouble("duration_diff", 0.0)).toInt()
+            } else null
+            val sync = if (obj.has("sync")) obj.optBoolean("sync", true) else true
+            val apiScore = obj.optDouble("score", 0.0)
+            val url = obj.optString("url").trim()
+            out.add(
+                MegalobizSearchItem(
+                    id = id,
+                    title = title,
+                    artist = artist,
+                    durationSec = durationSec,
+                    durationDiff = durationDiff,
+                    sync = sync,
+                    apiScore = apiScore,
+                    url = url,
+                    lrcUrl = lrcUrl
+                )
+            )
+        }
+        return out
+    }
+
+    internal fun parseMegalobizLrcJson(rawBody: String): MegalobizLrcPayload? {
+        if (rawBody.isBlank()) return null
+        val root = parseCompatJsonObject(rawBody.trim()) ?: return null
+        val container = if (root.has("lines") || root.has("lrc")) root else root.optJSONObject("data") ?: root
+
+        val rawLrc = container.optString("lrc").trim()
+        val metaArtist = container.optString("artist").trim()
+            .ifBlank { extractLrcMetaTag(rawLrc, "ar") }
+        val metaTitle = container.optString("title").trim()
+            .ifBlank { extractLrcMetaTag(rawLrc, "ti") }
+        val metaDurSec = container.optDouble("duration", 0.0).let { d ->
+            if (d > 0.0) (if (d > 1200.0) (d / 1000.0).toInt() else kotlin.math.round(d).toInt()) else 0
+        }.takeIf { it > 0 } ?: extractLrcLengthTagSec(rawLrc)
+
+        val cleanLrc = if (rawLrc.isNotBlank()) stripMegalobizServiceTags(rawLrc) else ""
+        val parsedFromLrc = if (cleanLrc.isNotBlank()) {
+            stripCreditMetaLinesIfBodyExists(parseLrcLines(cleanLrc))
+        } else emptyList()
+
+        val linesArr = container.optJSONArray("lines")
+        val parsedFromJsonLines = mutableListOf<LyricsLine>()
+        val plainFromJsonLines = mutableListOf<String>()
+        if (linesArr != null) {
+            for (i in 0 until linesArr.length()) {
+                val item = linesArr.optJSONObject(i) ?: continue
+                val timeMs = when {
+                    item.has("time_ms") -> item.optLong("time_ms", -1L)
+                    item.has("timeMs") -> item.optLong("timeMs", -1L)
+                    item.has("startTimeMs") -> item.optLong("startTimeMs", -1L)
+                    else -> -1L
+                }
+                val rawLineText = item.optString("text").trim()
+                val cleanedText = LRC_SERVICE_TAG_INLINE_REGEX.replace(rawLineText, "")
+                    .let { LRC_TIMESTAMP_PREFIX_REGEX.replace(it, "") }
+                    .trim()
+                if (cleanedText.isBlank()) continue
+                plainFromJsonLines.add(cleanedText)
+                if (timeMs >= 0L) {
+                    parsedFromJsonLines.add(LyricsLine(timeMs = timeMs, text = cleanedText))
+                }
+            }
+        }
+        val cleanedJsonLines = stripCreditMetaLinesIfBodyExists(parsedFromJsonLines.sortedBy { it.timeMs })
+
+        val chosenLines = when {
+            parsedFromLrc.any { it.words.isNotEmpty() } && parsedFromLrc.size >= MIN_SYNCED_LINES -> parsedFromLrc
+            cleanedJsonLines.size >= MIN_SYNCED_LINES -> cleanedJsonLines
+            parsedFromLrc.size >= MIN_SYNCED_LINES -> parsedFromLrc
+            cleanedJsonLines.isNotEmpty() -> cleanedJsonLines
+            else -> parsedFromLrc
+        }
+
+        val plainFallback = when {
+            chosenLines.isNotEmpty() -> chosenLines.joinToString("\n") { it.text }
+            plainFromJsonLines.isNotEmpty() -> plainFromJsonLines.joinToString("\n")
+            cleanLrc.isNotBlank() -> cleanLrc
+                .replace(Regex("""\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?]"""), "")
+                .lines()
+                .map { it.trim() }
+                .filter { it.isNotBlank() && !META_CREDIT_LINE_REGEX.containsMatchIn(it) }
+                .joinToString("\n")
+            else -> ""
+        }
+
+        if (chosenLines.isEmpty() && plainFallback.isBlank()) return null
+        val finalCleanLrc = when {
+            cleanLrc.isNotBlank() && chosenLines.isNotEmpty() && chosenLines === parsedFromLrc -> cleanLrc
+            chosenLines.isNotEmpty() -> formatLinesAsLrc(chosenLines)
+            else -> ""
+        }
+
+        return MegalobizLrcPayload(
+            lines = chosenLines,
+            cleanLrc = finalCleanLrc,
+            plainLyrics = plainFallback,
+            artist = metaArtist,
+            title = metaTitle,
+            durationSec = metaDurSec
         )
     }
 

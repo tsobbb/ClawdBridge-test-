@@ -5,10 +5,13 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.io.IOException
 import java.text.SimpleDateFormat
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.ceil
 
 enum class NetworkCategory(val label: String, val cooldownBucket: String) {
     GITHUB_API("GitHub API", "github_api"),
@@ -134,9 +137,21 @@ object HostCooldownGuard {
     ): Long? {
         if (httpCode != 403 && httpCode != 429) return null
 
-        val retrySeconds = retryAfterHeader?.trim()?.toLongOrNull()
+        val trimmedRetry = retryAfterHeader?.trim()
+        val retrySeconds = trimmedRetry?.toLongOrNull()
+            ?: trimmedRetry?.toDoubleOrNull()?.let { if (it > 0.0) ceil(it).toLong() else null }
         if (retrySeconds != null && retrySeconds > 0L) {
             return nowMs + (retrySeconds * 1000L).coerceIn(5_000L, MAX_COOLDOWN_MS)
+        }
+        if (!trimmedRetry.isNullOrBlank()) {
+            val dateDeltaMs = runCatching {
+                ZonedDateTime.parse(trimmedRetry, DateTimeFormatter.RFC_1123_DATE_TIME)
+                    .toInstant()
+                    .toEpochMilli() - nowMs
+            }.getOrNull()
+            if (dateDeltaMs != null && dateDeltaMs > 0L) {
+                return nowMs + dateDeltaMs.coerceIn(5_000L, MAX_COOLDOWN_MS)
+            }
         }
 
         val remaining = rateLimitRemainingHeader?.trim()?.toIntOrNull()
