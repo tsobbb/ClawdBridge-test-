@@ -516,6 +516,13 @@ internal class PreBlurredWordGlowBitmap(
     val bitmap: PreBlurredGlowBitmap
 )
 
+internal class PreBlurredLineGlowBitmap(
+    val visLine: Int,
+    val lineTop: Float,
+    val lineBottom: Float,
+    val bitmap: PreBlurredGlowBitmap
+)
+
 private val GLOW_BAYER_4X4 = floatArrayOf(
     0f / 16f, 8f / 16f, 2f / 16f, 10f / 16f,
     12f / 16f, 4f / 16f, 14f / 16f, 6f / 16f,
@@ -734,13 +741,22 @@ internal class WordGlowBitmapSeed(
     val seed: GlowBitmapSeed
 )
 
+internal class LineGlowBitmapSeed(
+    val visLine: Int,
+    val lineTop: Float,
+    val lineBottom: Float,
+    val seed: GlowBitmapSeed
+)
+
 internal class GlowRenderAssets(
     val wordBitmaps: List<PreBlurredWordGlowBitmap>? = null,
+    val lineBitmaps: List<PreBlurredLineGlowBitmap>? = null,
     val whiteBitmap: PreBlurredGlowBitmap? = null,
     val coloredBitmap: PreBlurredGlowBitmap? = null
 ) {
     val maxUnscaledPadPx: Float
-        get() = wordBitmaps?.firstOrNull()?.bitmap?.unscaledPadPx
+        get() = wordBitmaps?.maxOfOrNull { it.bitmap.unscaledPadPx }
+            ?: lineBitmaps?.maxOfOrNull { it.bitmap.unscaledPadPx }
             ?: coloredBitmap?.unscaledPadPx
             ?: whiteBitmap?.unscaledPadPx
             ?: 0f
@@ -767,6 +783,43 @@ internal fun paintWhiteGlowSeed(
     val pixels = IntArray(metrics.bmpW * metrics.bmpH)
     bitmap.getPixels(pixels, 0, metrics.bmpW, 0, 0, metrics.bmpW, metrics.bmpH)
     return GlowBitmapSeed(bitmap, pixels, metrics, textW, textH, blurPx, isColored = false)
+}
+
+internal fun paintLineGlowSeeds(
+    layout: TextLayoutResult,
+    blurPx: Float
+): List<LineGlowBitmapSeed> {
+    val textW = layout.size.width.toFloat()
+    val textH = layout.size.height.toFloat()
+    val lineCount = layout.lineCount
+    if (textW < 2f || textH < 2f || lineCount <= 0) return emptyList()
+
+    val seeds = ArrayList<LineGlowBitmapSeed>(lineCount)
+    for (visLine in 0 until lineCount) {
+        val clipTop = if (visLine == 0) 0f else layout.getLineTop(visLine)
+        val clipBottom = if (visLine == lineCount - 1) textH else layout.getLineBottom(visLine)
+        val sliceH = (clipBottom - clipTop).coerceAtLeast(2f)
+        val metrics = computeGlowBitmapMetrics(textW, sliceH, blurPx)
+        val bitmap = Bitmap.createBitmap(metrics.bmpW, metrics.bmpH, Bitmap.Config.ARGB_8888)
+        val androidCanvas = android.graphics.Canvas(bitmap)
+        val composeCanvas = ComposeCanvas(androidCanvas)
+        composeCanvas.save()
+        composeCanvas.scale(metrics.scale, metrics.scale)
+        composeCanvas.translate(metrics.unscaledPadPx, metrics.unscaledPadPx - clipTop)
+        composeCanvas.clipRect(0f, clipTop, textW, clipBottom)
+        layout.multiParagraph.paint(canvas = composeCanvas, color = Color.White)
+        composeCanvas.restore()
+
+        val pixels = IntArray(metrics.bmpW * metrics.bmpH)
+        bitmap.getPixels(pixels, 0, metrics.bmpW, 0, 0, metrics.bmpW, metrics.bmpH)
+        seeds += LineGlowBitmapSeed(
+            visLine = visLine,
+            lineTop = clipTop,
+            lineBottom = clipBottom,
+            seed = GlowBitmapSeed(bitmap, pixels, metrics, textW, sliceH, blurPx, isColored = false)
+        )
+    }
+    return seeds
 }
 
 internal fun paintWordGlowSeeds(

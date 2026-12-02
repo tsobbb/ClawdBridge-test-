@@ -67,15 +67,19 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.Paint
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
@@ -84,6 +88,7 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.ResolvedTextDirection
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.IntOffset
@@ -1008,6 +1013,21 @@ private fun SyncedLyricLineRow(
                 }
             }
             glowAssets = GlowRenderAssets(wordBitmaps = built)
+        } else if (isSweepMode && layout.lineCount > 1) {
+            val seeds = paintLineGlowSeeds(layout = layout, blurPx = effectiveGlowBlurPx)
+            if (seeds.isNotEmpty()) {
+                val built = withContext(Dispatchers.Default) {
+                    seeds.map { ls ->
+                        PreBlurredLineGlowBitmap(
+                            visLine = ls.visLine,
+                            lineTop = ls.lineTop,
+                            lineBottom = ls.lineBottom,
+                            bitmap = finishGlowSeedBlur(ls.seed)
+                        )
+                    }
+                }
+                glowAssets = GlowRenderAssets(lineBitmaps = built)
+            }
         } else if (isSingleGlowColor || isSweepMode) {
             val seed = paintWhiteGlowSeed(layout = layout, blurPx = effectiveGlowBlurPx) ?: return@LaunchedEffect
             val built = withContext(Dispatchers.Default) {
@@ -1058,17 +1078,22 @@ private fun SyncedLyricLineRow(
         ceil(activeGlowAssets?.maxUnscaledPadPx ?: 0f).toInt().coerceAtLeast(0)
     }
 
+    val lineSweepLayerPaint = remember { Paint() }
+
     Box(modifier = rowBaseModifier) {
         if (showGlowLayer && activeGlowAssets != null && (
                 !activeGlowAssets.wordBitmaps.isNullOrEmpty() ||
+                    !activeGlowAssets.lineBitmaps.isNullOrEmpty() ||
                     activeGlowAssets.whiteBitmap != null ||
                     activeGlowAssets.coloredBitmap != null
                 )
         ) {
             val wordGlowBitmaps = activeGlowAssets.wordBitmaps
+            val lineGlowBitmaps = activeGlowAssets.lineBitmaps
             val whiteGlowBitmap = activeGlowAssets.whiteBitmap
             val coloredGradientGlowBitmap = activeGlowAssets.coloredBitmap
             val glowNeedsOffscreen = useKaraokeSweep ||
+                !lineGlowBitmaps.isNullOrEmpty() ||
                 (!isSingleGlowColor && (!wordGlowBitmaps.isNullOrEmpty() || glowGradientPainter.shimmerEnabled))
             // Outset Canvas beyond row bounds without altering LazyColumn item size so Offscreen FBO never clips glow into a rectangle
             val glowCanvasModifier = Modifier
@@ -1152,6 +1177,97 @@ private fun SyncedLyricLineRow(
                         }
                         drawRect(color = Color.Black.copy(alpha = glowAlpha), blendMode = BlendMode.DstIn)
                     }
+                } else if (!lineGlowBitmaps.isNullOrEmpty()) {
+                    val continuousProgress = if (useKaraokeSweep) {
+                        schedule.evalContinuousProgress(effectivePosMsState.value)
+                    } else {
+                        1f
+                    }
+                    if (useKaraokeSweep && continuousProgress <= 0.0005f) return@Canvas
+                    val lineCount = layout.lineCount
+                    var totalLineWidth = 0f
+                    for (v in 0 until lineCount) {
+                        totalLineWidth += (layout.getLineRight(v) - layout.getLineLeft(v)).coerceAtLeast(1f)
+                    }
+                    val beamPx = continuousProgress.coerceIn(0f, 1f) * totalLineWidth.coerceAtLeast(1f)
+                    val halfFeather = (featherPx * 0.5f).coerceAtLeast(6f)
+                    val tintFilter = if (isSingleGlowColor) {
+                        ColorFilter.tint(glowColors.first(), BlendMode.Modulate)
+                    } else {
+                        null
+                    }
+                    var accWidth = 0f
+                    for (lg in lineGlowBitmaps) {
+                        if (lg.visLine >= lineCount) continue
+                        val lineLeft = textOriginX + layout.getLineLeft(lg.visLine)
+                        val lineRight = textOriginX + layout.getLineRight(lg.visLine)
+                        val lineW = (lineRight - lineLeft).coerceAtLeast(1f)
+                        val lineStartPx = accWidth
+                        val lineEndPx = accWidth + lineW
+                        accWidth = lineEndPx
+
+                        if (useKaraokeSweep && beamPx <= lineStartPx) continue
+
+                        val bmp = lg.bitmap
+                        val pad = bmp.unscaledPadPx
+                        val dstX = (textOriginX - pad).roundToInt()
+                        val dstY = (textOriginY + lg.lineTop - pad).roundToInt()
+                        val dstW = ceil(bmp.image.width / bmp.scale).toInt().coerceAtLeast(1)
+                        val dstH = ceil(bmp.image.height / bmp.scale).toInt().coerceAtLeast(1)
+
+                        if (!useKaraokeSweep || continuousProgress >= 0.9995f || beamPx >= lineEndPx) {
+                            drawImage(
+                                image = bmp.image,
+                                dstOffset = IntOffset(dstX, dstY),
+                                dstSize = IntSize(dstW, dstH),
+                                alpha = 1f,
+                                filterQuality = FilterQuality.High,
+                                colorFilter = tintFilter
+                            )
+                        } else {
+                            val localFrac = ((beamPx - lineStartPx) / lineW).coerceIn(0f, 1f)
+                            val isRtl = layout.getParagraphDirection(lg.visLine) == ResolvedTextDirection.Rtl
+                            val edgeX = if (isRtl) lineRight - lineW * localFrac else lineLeft + lineW * localFrac
+                            val bandTop = dstY.toFloat().coerceAtLeast(0f)
+                            val bandBottom = (dstY + dstH).toFloat().coerceAtMost(size.height)
+                            val bandHeight = (bandBottom - bandTop).coerceAtLeast(1f)
+                            drawContext.canvas.saveLayer(
+                                Rect(0f, bandTop, size.width, bandBottom),
+                                lineSweepLayerPaint
+                            )
+                            try {
+                                drawImage(
+                                    image = bmp.image,
+                                    dstOffset = IntOffset(dstX, dstY),
+                                    dstSize = IntSize(dstW, dstH),
+                                    alpha = 1f,
+                                    filterQuality = FilterQuality.High,
+                                    colorFilter = tintFilter
+                                )
+                                val maskBrush = glowSweepShaderCache.obtainMaskBrush(
+                                    sungArgb = Color.Black.toArgb(),
+                                    unsungArgb = 0,
+                                    halfFeather = halfFeather,
+                                    edgeX = edgeX,
+                                    isRtl = isRtl
+                                )
+                                drawRect(
+                                    brush = maskBrush,
+                                    topLeft = Offset(0f, bandTop),
+                                    size = Size(size.width, bandHeight),
+                                    blendMode = BlendMode.DstIn
+                                )
+                            } finally {
+                                drawContext.canvas.restore()
+                            }
+                        }
+                    }
+                    if (!isSingleGlowColor) {
+                        with(glowGradientPainter) {
+                            drawTextGradientFill(BlendMode.SrcIn)
+                        }
+                    }
+                    drawRect(color = Color.Black.copy(alpha = glowAlpha), blendMode = BlendMode.DstIn)
                 } else {
                     val bmp = coloredGradientGlowBitmap ?: whiteGlowBitmap ?: return@Canvas
                     val pad = bmp.unscaledPadPx
@@ -1327,7 +1443,9 @@ private fun SyncedLyricLineRow(
         )
         val resolvedStyle = when {
             isWordSegmentedActive -> baseTextStyle.copy(color = Color.Transparent)
-            needsOffscreenForeground -> baseTextStyle.copy(color = Color.White)
+            needsOffscreenForeground -> baseTextStyle.copy(
+                color = if (gradientPainter.requiresShaderFill) Color.White else resolvedPalette.primaryColor
+            )
             staticTextBrush != null -> baseTextStyle.copy(brush = staticTextBrush)
             isActive -> baseTextStyle.copy(color = resolvedPalette.primaryColor)
             else -> baseTextStyle.copy(color = resolvedPalette.inactiveColor)

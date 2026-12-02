@@ -87,6 +87,7 @@ import com.example.ui.theme.SpecularStroke
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
+import com.example.ui.theme.computeAdaptiveBackdropScrimAlpha
 import com.example.ui.theme.withTabularNumbers
 import java.util.Locale
 import kotlin.math.PI
@@ -1365,54 +1366,95 @@ internal fun LyricsColorSettingsSection(
             }
         }
 
-        // Live Mini Preview Card — reflects the currently active background gradient/mode
+        // Live Mini Preview Card — reflects the currently active PlayerDynamicBackdrop & scrim in lyrics mode
+        val preferLightBackdrop = resolvedPalette.isDarkText
         val previewBackdropBrush = remember(
-            resolvedPalette.isDarkText,
+            preferLightBackdrop,
             styleConfig.backgroundMode,
             livingPalette.backgroundStyle,
+            livingPalette.vibrancyFloat,
+            livingPalette.isTrackActive,
+            livingPalette.isBrightCover,
+            livingPalette.backdropMeanLuminance,
+            livingPalette.backdropBrightFraction,
+            livingPalette.backdropPeakLuminance,
             livingPalette.dot1,
             livingPalette.dot2,
             livingPalette.cardTint,
+            livingPalette.targetCloudPalette,
             livingPalette.targetAppleLiquidPalette,
             livingPalette.targetMeshSilkPalette,
+            livingPalette.targetGridNinePalette,
             livingPalette.targetTonalStops
         ) {
-            if (resolvedPalette.isDarkText) {
-                val baseA = lerp(livingPalette.dot1, Color(0xFFF3F4F6), 0.35f)
-                val baseB = lerp(livingPalette.dot2, Color(0xFFE5E7EB), 0.28f)
-                Brush.linearGradient(listOf(baseA, baseB))
-            } else if (styleConfig.backgroundMode == PlayerBackgroundMode.SOLID) {
-                val solid = lerp(Color(0xFF07080B), livingPalette.cardTint, 0.72f)
-                Brush.linearGradient(listOf(solid, solid))
-            } else if (styleConfig.backgroundMode == PlayerBackgroundMode.GRADIENT &&
-                livingPalette.backgroundStyle == BackgroundStyle.PURE_BLACK
-            ) {
-                Brush.linearGradient(listOf(Color(0xFF060709), Color(0xFF0B0D12)))
-            } else {
-                val previewPair = when {
-                    styleConfig.backgroundMode == PlayerBackgroundMode.GRADIENT &&
-                        livingPalette.backgroundStyle == BackgroundStyle.APPLE_MUSIC &&
-                        livingPalette.targetAppleLiquidPalette.size >= 5 -> {
-                        livingPalette.targetAppleLiquidPalette[1] to livingPalette.targetAppleLiquidPalette[2]
+            val scalars = ContrastGuard.computeVibrancyScalars(livingPalette.vibrancyFloat)
+            when {
+                styleConfig.backgroundMode == PlayerBackgroundMode.SOLID -> {
+                    val solid = if (preferLightBackdrop) {
+                        lerp(livingPalette.dot1, Color(0xFFE5E7EB), 0.38f)
+                    } else {
+                        lerp(Color(0xFF07080B), livingPalette.cardTint, 0.72f)
                     }
-                    styleConfig.backgroundMode == PlayerBackgroundMode.GRADIENT &&
-                        livingPalette.backgroundStyle == BackgroundStyle.MESH_SILK &&
-                        livingPalette.targetMeshSilkPalette.size >= 5 -> {
-                        livingPalette.targetMeshSilkPalette[1] to livingPalette.targetMeshSilkPalette[2]
-                    }
-                    styleConfig.backgroundMode == PlayerBackgroundMode.GRADIENT &&
-                        livingPalette.backgroundStyle == BackgroundStyle.TONAL &&
-                        livingPalette.targetTonalStops.size >= 7 -> {
-                        livingPalette.targetTonalStops[2] to livingPalette.targetTonalStops[6]
-                    }
-                    else -> livingPalette.dot1 to livingPalette.dot2
+                    Brush.linearGradient(listOf(solid, solid))
                 }
-                Brush.linearGradient(
-                    listOf(
-                        lerp(Color(0xFF0B0E14), previewPair.first, 0.36f),
-                        lerp(Color(0xFF10141E), previewPair.second, 0.32f)
+                styleConfig.backgroundMode == PlayerBackgroundMode.GRADIENT &&
+                    livingPalette.backgroundStyle == BackgroundStyle.PURE_BLACK -> {
+                    Brush.linearGradient(listOf(Color(0xFF060709), Color(0xFF0B0D12)))
+                }
+                else -> {
+                    val rawPair = when {
+                        styleConfig.backgroundMode == PlayerBackgroundMode.BLUR ||
+                            (styleConfig.backgroundMode == PlayerBackgroundMode.GRADIENT &&
+                                livingPalette.backgroundStyle == BackgroundStyle.BLUR) -> {
+                            if (!livingPalette.isTrackActive && livingPalette.targetCloudPalette.size >= 2) {
+                                livingPalette.targetCloudPalette[0] to livingPalette.targetCloudPalette[1]
+                            } else {
+                                livingPalette.dot1 to livingPalette.dot2
+                            }
+                        }
+                        livingPalette.backgroundStyle == BackgroundStyle.APPLE_MUSIC &&
+                            livingPalette.targetAppleLiquidPalette.size >= 5 -> {
+                            livingPalette.targetAppleLiquidPalette[1] to livingPalette.targetAppleLiquidPalette[2]
+                        }
+                        livingPalette.backgroundStyle == BackgroundStyle.MESH_SILK &&
+                            livingPalette.targetGridNinePalette.size >= 6 -> {
+                            livingPalette.targetGridNinePalette[1] to livingPalette.targetGridNinePalette[4]
+                        }
+                        livingPalette.backgroundStyle == BackgroundStyle.MESH_SILK &&
+                            livingPalette.targetMeshSilkPalette.size >= 5 -> {
+                            livingPalette.targetMeshSilkPalette[1] to livingPalette.targetMeshSilkPalette[2]
+                        }
+                        livingPalette.backgroundStyle == BackgroundStyle.TONAL &&
+                            livingPalette.targetTonalStops.size >= 7 -> {
+                            livingPalette.targetTonalStops[2] to livingPalette.targetTonalStops[4]
+                        }
+                        else -> livingPalette.dot1 to livingPalette.dot2
+                    }
+                    val overlayAlpha = when {
+                        preferLightBackdrop -> 0f
+                        styleConfig.backgroundMode == PlayerBackgroundMode.BLUR ||
+                            livingPalette.backgroundStyle == BackgroundStyle.BLUR -> {
+                            val playerTopScrim = (0.24f * scalars.scrimMultiplier).coerceIn(0.08f, 0.42f)
+                            val adaptive = computeAdaptiveBackdropScrimAlpha(
+                                isBrightCover = livingPalette.isBrightCover,
+                                meanLuminance = livingPalette.backdropMeanLuminance,
+                                brightFraction = livingPalette.backdropBrightFraction,
+                                peakLuminance = livingPalette.backdropPeakLuminance,
+                                vibrancyFloat = livingPalette.vibrancyFloat,
+                                scrimFloorOverride = playerTopScrim,
+                                preferLightBackdrop = false
+                            )
+                            (adaptive * 0.64f).coerceIn(0.08f, 0.48f)
+                        }
+                        else -> (0.18f * scalars.scrimMultiplier).coerceIn(0.05f, 0.34f)
+                    }
+                    Brush.linearGradient(
+                        listOf(
+                            lerp(rawPair.first, Color(0xFF06080C), overlayAlpha),
+                            lerp(rawPair.second, Color(0xFF06080C), overlayAlpha)
+                        )
                     )
-                )
+                }
             }
         }
         Box(
@@ -1451,7 +1493,7 @@ internal fun LyricsColorSettingsSection(
                         fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = resolvedPalette.inactiveColor.copy(
-                            alpha = maxOf(0.50f, resolvedPalette.inactiveMinAlpha)
+                            alpha = maxOf(0.44f, resolvedPalette.inactiveMinAlpha)
                         )
                     )
                 )
