@@ -109,6 +109,7 @@ import com.example.ui.theme.HairlineDivider
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.LivingPaletteState
 import com.example.ui.theme.NestedSurface
+import com.example.ui.theme.PlayerZoneContrastTheme
 import com.example.ui.theme.SecondaryGlass
 import com.example.ui.theme.SemanticCoral
 import com.example.ui.theme.SheetScrim
@@ -507,7 +508,8 @@ internal fun PlayerSeekSection(
     onToggleRemainingTime: () -> Unit,
     onScrubStart: (Long) -> Unit,
     onScrubMove: (Long) -> Unit,
-    onScrubEnd: (Long) -> Unit
+    onScrubEnd: (Long) -> Unit,
+    zoneTheme: PlayerZoneContrastTheme? = null
 ) {
     val duration = track.durationMs.coerceAtLeast(0L)
     val shownSecond by remember(duration) {
@@ -564,11 +566,14 @@ internal fun PlayerSeekSection(
                 .testTag("player_seek_bar"),
             contentAlignment = Alignment.Center
         ) {
+            val barAccent = zoneTheme?.bottomAccent ?: accentColor
+            val inactiveTrackColor = zoneTheme?.seekTrackInactive ?: Color.White.copy(alpha = 0.14f)
             if (wavyEnabled) {
                 PlayerDrawPhaseWavySeekBar(
                     fractionProvider = fractionProvider,
                     isPlaying = track.isPlaying,
-                    activeColor = accentColor,
+                    activeColor = barAccent,
+                    inactiveColor = inactiveTrackColor,
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(22.dp)
@@ -576,7 +581,8 @@ internal fun PlayerSeekSection(
             } else {
                 CleanLinearSeekBar(
                     fractionProvider = fractionProvider,
-                    activeColor = accentColor,
+                    activeColor = barAccent,
+                    inactiveColor = inactiveTrackColor,
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(22.dp)
@@ -584,6 +590,8 @@ internal fun PlayerSeekSection(
             }
         }
 
+        val clockAccent = zoneTheme?.bottomAccent ?: accentColor
+        val clockMuted = zoneTheme?.bottomMuted ?: TextMuted
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -593,7 +601,7 @@ internal fun PlayerSeekSection(
                 text = formatPlayerClock(shownSecond * 1000L),
                 style = MaterialTheme.typography.labelLarge.withTabularNumbers().copy(
                     fontFamily = JetBrainsMonoFontFamily,
-                    color = accentColor,
+                    color = clockAccent,
                     fontWeight = FontWeight.SemiBold
                 )
             )
@@ -608,7 +616,7 @@ internal fun PlayerSeekSection(
                 text = rightLabel,
                 style = MaterialTheme.typography.labelMedium.withTabularNumbers().copy(
                     fontFamily = JetBrainsMonoFontFamily,
-                    color = TextMuted
+                    color = clockMuted
                 ),
                 modifier = Modifier
                     .clip(RoundedCornerShape(6.dp))
@@ -624,6 +632,7 @@ private fun PlayerDrawPhaseWavySeekBar(
     fractionProvider: () -> Float,
     isPlaying: Boolean,
     activeColor: Color,
+    inactiveColor: Color = Color.White.copy(alpha = 0.14f),
     modifier: Modifier = Modifier
 ) {
     val ampState = remember { mutableFloatStateOf(if (isPlaying) 1f else 0f) }
@@ -675,7 +684,7 @@ private fun PlayerDrawPhaseWavySeekBar(
         val strokePx = 3.5.dp.toPx()
 
         drawLine(
-            color = Color.White.copy(alpha = 0.14f),
+            color = inactiveColor,
             start = Offset(splitX, cy),
             end = Offset(width, cy),
             strokeWidth = 3.dp.toPx(),
@@ -722,13 +731,14 @@ private fun PlayerDrawPhaseWavySeekBar(
 private fun CleanLinearSeekBar(
     fractionProvider: () -> Float,
     activeColor: Color,
+    inactiveColor: Color = Color.White.copy(alpha = 0.16f),
     modifier: Modifier = Modifier
 ) {
     Canvas(modifier = modifier) {
         val cy = size.height / 2f
         val splitX = (size.width * fractionProvider().coerceIn(0f, 1f)).coerceIn(0f, size.width)
         drawLine(
-            color = Color.White.copy(alpha = 0.16f),
+            color = inactiveColor,
             start = Offset(0f, cy),
             end = Offset(size.width, cy),
             strokeWidth = 4.dp.toPx(),
@@ -759,8 +769,15 @@ internal fun PlayerTransportControls(
     onPrevious: () -> Unit,
     onTogglePlayPause: () -> Unit,
     onNext: () -> Unit,
-    onSeekPlus10: () -> Unit
+    onSeekPlus10: () -> Unit,
+    zoneTheme: PlayerZoneContrastTheme? = null
 ) {
+    val secondaryInk = zoneTheme?.bottomSecondary ?: TextSecondary
+    val primaryInk = zoneTheme?.bottomPrimary ?: TextPrimary
+    val playBg = zoneTheme?.playButtonBg ?: accentColor
+    val playIconTint = zoneTheme?.playButtonIcon ?: Color(0xFF06080C)
+    val playBorder = zoneTheme?.playButtonBorder?.takeIf { it.alpha > 0.01f }?.let { BorderStroke(1.dp, it) }
+
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceEvenly,
@@ -775,7 +792,7 @@ internal fun PlayerTransportControls(
             Icon(
                 imageVector = Icons.Default.Replay10,
                 contentDescription = "Назад 10 секунд",
-                tint = TextSecondary,
+                tint = secondaryInk,
                 modifier = Modifier.size(26.dp)
             )
         }
@@ -789,7 +806,7 @@ internal fun PlayerTransportControls(
             Icon(
                 imageVector = Icons.Default.SkipPrevious,
                 contentDescription = "Предыдущий трек",
-                tint = TextPrimary,
+                tint = primaryInk,
                 modifier = Modifier.size(34.dp)
             )
         }
@@ -801,7 +818,8 @@ internal fun PlayerTransportControls(
         )
         Surface(
             shape = RoundedCornerShape(playCorner),
-            color = accentColor,
+            color = playBg,
+            border = playBorder,
             modifier = Modifier
                 .size(68.dp)
                 .clip(RoundedCornerShape(playCorner))
@@ -812,7 +830,7 @@ internal fun PlayerTransportControls(
                 Icon(
                     imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
                     contentDescription = if (isPlaying) "Пауза" else "Воспроизвести",
-                    tint = Color(0xFF06080C),
+                    tint = playIconTint,
                     modifier = Modifier.size(34.dp)
                 )
             }
@@ -827,7 +845,7 @@ internal fun PlayerTransportControls(
             Icon(
                 imageVector = Icons.Default.SkipNext,
                 contentDescription = "Следующий трек",
-                tint = TextPrimary,
+                tint = primaryInk,
                 modifier = Modifier.size(34.dp)
             )
         }
@@ -841,7 +859,7 @@ internal fun PlayerTransportControls(
             Icon(
                 imageVector = Icons.Default.Forward10,
                 contentDescription = "Вперёд 10 секунд",
-                tint = TextSecondary,
+                tint = secondaryInk,
                 modifier = Modifier.size(26.dp)
             )
         }
@@ -857,9 +875,16 @@ internal fun PlayerBottomActionPills(
     accentColor: Color,
     onToggleOffsetPopover: () -> Unit,
     onToggleLyrics: () -> Unit,
-    onOpenInfo: () -> Unit
+    onOpenInfo: () -> Unit,
+    zoneTheme: PlayerZoneContrastTheme? = null
 ) {
     val offsetLabel = if (syncOffsetMs > 0) "+${syncOffsetMs} мс" else "${syncOffsetMs} мс"
+    val pillAccent = zoneTheme?.bottomAccent ?: accentColor
+    val pillSecondary = zoneTheme?.bottomSecondary ?: TextSecondary
+    val pillBg = zoneTheme?.pillSurface ?: SecondaryGlass
+    val pillActiveBg = zoneTheme?.pillActiveSurface ?: accentColor.copy(alpha = 0.16f)
+    val pillStroke = zoneTheme?.pillStroke ?: SpecularStroke
+    val pillActiveStroke = zoneTheme?.pillActiveStroke ?: accentColor.copy(alpha = 0.42f)
 
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -868,7 +893,10 @@ internal fun PlayerBottomActionPills(
     ) {
         PlayerActionPill(
             active = isOffsetPopoverOpen || syncOffsetMs != 0,
-            accentColor = accentColor,
+            surfaceColor = pillBg,
+            activeSurfaceColor = pillActiveBg,
+            strokeColor = pillStroke,
+            activeStrokeColor = pillActiveStroke,
             onClick = onToggleOffsetPopover,
             modifier = Modifier
                 .weight(1f)
@@ -877,7 +905,7 @@ internal fun PlayerBottomActionPills(
             Icon(
                 imageVector = Icons.Default.Timer,
                 contentDescription = null,
-                tint = if (isOffsetPopoverOpen || syncOffsetMs != 0) accentColor else TextSecondary,
+                tint = if (isOffsetPopoverOpen || syncOffsetMs != 0) pillAccent else pillSecondary,
                 modifier = Modifier.size(16.dp)
             )
             Spacer(modifier = Modifier.width(5.dp))
@@ -885,7 +913,7 @@ internal fun PlayerBottomActionPills(
                 text = offsetLabel,
                 style = MaterialTheme.typography.labelMedium.withTabularNumbers().copy(
                     fontFamily = JetBrainsMonoFontFamily,
-                    color = if (isOffsetPopoverOpen || syncOffsetMs != 0) accentColor else TextSecondary,
+                    color = if (isOffsetPopoverOpen || syncOffsetMs != 0) pillAccent else pillSecondary,
                     fontWeight = FontWeight.Medium
                 ),
                 maxLines = 1
@@ -894,7 +922,10 @@ internal fun PlayerBottomActionPills(
 
         PlayerActionPill(
             active = isLyricsMode,
-            accentColor = accentColor,
+            surfaceColor = pillBg,
+            activeSurfaceColor = pillActiveBg,
+            strokeColor = pillStroke,
+            activeStrokeColor = pillActiveStroke,
             onClick = onToggleLyrics,
             modifier = Modifier
                 .weight(1f)
@@ -903,14 +934,14 @@ internal fun PlayerBottomActionPills(
             Icon(
                 imageVector = Icons.Default.Lyrics,
                 contentDescription = null,
-                tint = if (isLyricsMode) accentColor else TextSecondary,
+                tint = if (isLyricsMode) pillAccent else pillSecondary,
                 modifier = Modifier.size(16.dp)
             )
             Spacer(modifier = Modifier.width(5.dp))
             Text(
                 text = "Lyrics",
                 style = MaterialTheme.typography.labelMedium.copy(
-                    color = if (isLyricsMode) accentColor else TextSecondary,
+                    color = if (isLyricsMode) pillAccent else pillSecondary,
                     fontWeight = if (isLyricsMode) FontWeight.SemiBold else FontWeight.Medium
                 ),
                 maxLines = 1
@@ -921,14 +952,17 @@ internal fun PlayerBottomActionPills(
                     modifier = Modifier
                         .size(5.dp)
                         .clip(CircleShape)
-                        .background(accentColor)
+                        .background(pillAccent)
                 )
             }
         }
 
         PlayerActionPill(
             active = false,
-            accentColor = accentColor,
+            surfaceColor = pillBg,
+            activeSurfaceColor = pillActiveBg,
+            strokeColor = pillStroke,
+            activeStrokeColor = pillActiveStroke,
             onClick = onOpenInfo,
             modifier = Modifier
                 .weight(1f)
@@ -937,14 +971,14 @@ internal fun PlayerBottomActionPills(
             Icon(
                 imageVector = Icons.Default.Info,
                 contentDescription = null,
-                tint = TextSecondary,
+                tint = pillSecondary,
                 modifier = Modifier.size(16.dp)
             )
             Spacer(modifier = Modifier.width(5.dp))
             Text(
                 text = "Инфо",
                 style = MaterialTheme.typography.labelMedium.copy(
-                    color = TextSecondary,
+                    color = pillSecondary,
                     fontWeight = FontWeight.Medium
                 ),
                 maxLines = 1
@@ -956,17 +990,20 @@ internal fun PlayerBottomActionPills(
 @Composable
 private fun PlayerActionPill(
     active: Boolean,
-    accentColor: Color,
+    surfaceColor: Color,
+    activeSurfaceColor: Color,
+    strokeColor: Color,
+    activeStrokeColor: Color,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     content: @Composable () -> Unit
 ) {
     Surface(
         shape = RoundedCornerShape(999.dp),
-        color = if (active) accentColor.copy(alpha = 0.16f) else SecondaryGlass,
+        color = if (active) activeSurfaceColor else surfaceColor,
         border = BorderStroke(
             0.75.dp,
-            if (active) accentColor.copy(alpha = 0.42f) else SpecularStroke
+            if (active) activeStrokeColor else strokeColor
         ),
         modifier = modifier
             .height(44.dp)

@@ -117,12 +117,14 @@ import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.LivingPaletteState
 import com.example.ui.theme.MintCta
 import com.example.ui.theme.NestedSurface
+import com.example.ui.theme.PlayerZoneContrastTheme
 import com.example.ui.theme.SpecularStroke
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.computeAdaptiveBackdropScrimAlpha
 import com.example.ui.theme.computeBlurBackdropScrimStops
+import com.example.ui.theme.rememberAnimatedPlayerZoneContrastTheme
 import com.example.ui.theme.withTabularNumbers
 import com.example.util.AppMetadataResolver
 import kotlinx.coroutines.delay
@@ -435,6 +437,16 @@ private fun FullscreenPlayerContent(
         livingPalette = livingPalette
     )
     val preferLightBackdrop = isLyricsMode && resolvedLyricsPalette.isDarkText
+    val zoneTheme = rememberAnimatedPlayerZoneContrastTheme(
+        hasMedia = track.hasMedia,
+        backgroundMode = styleConfig.backgroundMode,
+        backgroundStyle = livingPalette.backgroundStyle,
+        vibrancyFloat = backgroundVibrancyFloat,
+        isLyricsMode = isLyricsMode,
+        preferLightLyricsBackdrop = preferLightBackdrop,
+        effectiveAccent = effectiveAccent,
+        livingPalette = livingPalette
+    )
 
     val resolvedApp = remember(track.player) {
         if (track.player.isNotBlank()) AppMetadataResolver.resolveApp(context, track.player) else null
@@ -507,6 +519,7 @@ private fun FullscreenPlayerContent(
                 resolvedAppName = resolvedApp?.displayName ?: "Clawd Bridge",
                 resolvedAppIcon = resolvedApp?.icon,
                 accentColor = effectiveAccent,
+                zoneTheme = zoneTheme,
                 onDismiss = onDismiss,
                 onHeaderTap = {
                     if (isLyricsMode) isLyricsMode = false
@@ -541,6 +554,7 @@ private fun FullscreenPlayerContent(
                             livingPalette = livingPalette,
                             effectiveAccent = effectiveAccent,
                             styleConfig = styleConfig,
+                            zoneTheme = zoneTheme,
                             onSkipNext = onSkipNext,
                             onSkipPrevious = onSkipPrevious,
                             dismissDragModifier = verticalDismissModifier
@@ -557,7 +571,8 @@ private fun FullscreenPlayerContent(
                             lyricsState = lyricsState,
                             onSeekToDisplayMs = seekToDisplayTarget,
                             onRefreshLyrics = { onRefreshLyrics(null) },
-                            onOpenProviderMenu = { showOverflowSheet = true }
+                            onOpenProviderMenu = { showOverflowSheet = true },
+                            zoneContrastTheme = zoneTheme
                         )
                     }
                 }
@@ -599,7 +614,8 @@ private fun FullscreenPlayerContent(
                         onScrubEnd = { targetMs ->
                             isScrubbingState.value = false
                             seekToDisplayTarget(targetMs)
-                        }
+                        },
+                        zoneTheme = zoneTheme
                     )
 
                     Spacer(modifier = Modifier.height(10.dp))
@@ -641,7 +657,8 @@ private fun FullscreenPlayerContent(
                             localSeekGraceUntilMsState.longValue = nowElapsed + 650L
                             displayPositionMsState.longValue = nextDisplay
                             onSeekByDelta(10_000L)
-                        }
+                        },
+                        zoneTheme = zoneTheme
                     )
 
                     Spacer(modifier = Modifier.height(14.dp))
@@ -657,7 +674,8 @@ private fun FullscreenPlayerContent(
                         onToggleLyrics = {
                             isLyricsMode = !isLyricsMode
                         },
-                        onOpenInfo = { showInfoSheet = true }
+                        onOpenInfo = { showInfoSheet = true },
+                        zoneTheme = zoneTheme
                     )
                 }
             }
@@ -870,6 +888,7 @@ private fun PlayerHeaderBar(
     resolvedAppName: String,
     resolvedAppIcon: ImageBitmap?,
     accentColor: Color,
+    zoneTheme: PlayerZoneContrastTheme? = null,
     onDismiss: () -> Unit,
     onHeaderTap: () -> Unit,
     onCustomStyleBadgeClick: () -> Unit,
@@ -877,6 +896,13 @@ private fun PlayerHeaderBar(
     onOpenMenu: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val topPrimaryInk = zoneTheme?.topPrimary ?: TextPrimary
+    val topSecondaryInk = zoneTheme?.topSecondary ?: TextSecondary
+    val topMutedInk = zoneTheme?.topMuted ?: TextMuted
+    val topAccentInk = zoneTheme?.topAccent ?: accentColor
+    val topSurfaceColor = zoneTheme?.topSurface ?: NestedSurface
+    val topStrokeColor = zoneTheme?.topStroke ?: SpecularStroke
+
     Row(
         modifier = modifier
             .fillMaxWidth()
@@ -893,7 +919,7 @@ private fun PlayerHeaderBar(
             Icon(
                 imageVector = Icons.Default.KeyboardArrowDown,
                 contentDescription = "Свернуть плеер",
-                tint = TextPrimary,
+                tint = topPrimaryInk,
                 modifier = Modifier.size(28.dp)
             )
         }
@@ -912,7 +938,7 @@ private fun PlayerHeaderBar(
                     modifier = Modifier
                         .size(36.dp)
                         .clip(RoundedCornerShape(9.dp))
-                        .background(NestedSurface),
+                        .background(topSurfaceColor),
                     contentAlignment = Alignment.Center
                 ) {
                     if (artworkImage != null) {
@@ -926,7 +952,7 @@ private fun PlayerHeaderBar(
                         Icon(
                             imageVector = Icons.Default.MusicNote,
                             contentDescription = null,
-                            tint = accentColor,
+                            tint = topAccentInk,
                             modifier = Modifier.size(18.dp)
                         )
                     }
@@ -939,7 +965,7 @@ private fun PlayerHeaderBar(
                         Text(
                             text = track.title.ifBlank { "Без названия" },
                             style = MaterialTheme.typography.titleSmall.copy(
-                                color = TextPrimary,
+                                color = topPrimaryInk,
                                 fontWeight = FontWeight.SemiBold
                             ),
                             maxLines = 1,
@@ -948,14 +974,14 @@ private fun PlayerHeaderBar(
                         )
                         if (hasCustomTrackStyle) {
                             CustomTrackStyleBadge(
-                                accentColor = accentColor,
+                                accentColor = topAccentInk,
                                 onClick = onCustomStyleBadgeClick
                             )
                         }
                     }
                     Text(
                         text = track.artist.ifBlank { resolvedAppName },
-                        style = MaterialTheme.typography.labelSmall.copy(color = TextMuted),
+                        style = MaterialTheme.typography.labelSmall.copy(color = topMutedInk),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -971,8 +997,8 @@ private fun PlayerHeaderBar(
             ) {
                 Surface(
                     shape = RoundedCornerShape(999.dp),
-                    color = NestedSurface,
-                    border = BorderStroke(0.5.dp, SpecularStroke),
+                    color = topSurfaceColor,
+                    border = BorderStroke(0.5.dp, topStrokeColor),
                     modifier = Modifier.weight(1f, fill = false)
                 ) {
                     Row(
@@ -992,14 +1018,14 @@ private fun PlayerHeaderBar(
                             Icon(
                                 imageVector = Icons.Default.MusicNote,
                                 contentDescription = null,
-                                tint = accentColor,
+                                tint = topAccentInk,
                                 modifier = Modifier.size(15.dp)
                             )
                         }
                         Text(
                             text = resolvedAppName,
                             style = MaterialTheme.typography.labelMedium.copy(
-                                color = TextSecondary,
+                                color = topSecondaryInk,
                                 fontWeight = FontWeight.Medium
                             ),
                             maxLines = 1,
@@ -1009,7 +1035,7 @@ private fun PlayerHeaderBar(
                 }
                 if (hasCustomTrackStyle) {
                     CustomTrackStyleBadge(
-                        accentColor = accentColor,
+                        accentColor = topAccentInk,
                         onClick = onCustomStyleBadgeClick
                     )
                 }
@@ -1026,7 +1052,7 @@ private fun PlayerHeaderBar(
                 Icon(
                     imageVector = if (isFocusMode) Icons.Default.CloseFullscreen else Icons.Default.CenterFocusStrong,
                     contentDescription = if (isFocusMode) "Выйти из режима экрана" else "Настольный режим (экран не гаснет)",
-                    tint = if (isFocusMode) accentColor else TextSecondary,
+                    tint = if (isFocusMode) topAccentInk else topSecondaryInk,
                     modifier = Modifier.size(21.dp)
                 )
             }
@@ -1040,7 +1066,7 @@ private fun PlayerHeaderBar(
                 Icon(
                     imageVector = Icons.Default.MoreVert,
                     contentDescription = "Меню плеера",
-                    tint = TextPrimary
+                    tint = topPrimaryInk
                 )
             }
         }
@@ -1081,6 +1107,7 @@ private fun PlayerCoverStage(
     livingPalette: LivingPaletteState,
     effectiveAccent: Color,
     styleConfig: PlayerStyleConfig,
+    zoneTheme: PlayerZoneContrastTheme? = null,
     onSkipNext: () -> Unit,
     onSkipPrevious: () -> Unit,
     dismissDragModifier: Modifier
@@ -1281,6 +1308,12 @@ private fun PlayerCoverStage(
             TextAlign.Start
         }
 
+        val bottomPrimaryInk = zoneTheme?.bottomPrimary ?: TextPrimary
+        val bottomAccentInk = zoneTheme?.bottomAccent ?: effectiveAccent
+        val bottomMutedInk = zoneTheme?.bottomMuted ?: TextMuted
+        val badgeSurfaceColor = zoneTheme?.badgeSurface ?: NestedSurface
+        val badgeStrokeColor = zoneTheme?.badgeStroke ?: SpecularStroke
+
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1296,7 +1329,7 @@ private fun PlayerCoverStage(
                     text = track.title.ifBlank { "Без названия" },
                     style = MaterialTheme.typography.headlineSmall.copy(
                         fontWeight = FontWeight.Bold,
-                        color = TextPrimary
+                        color = bottomPrimaryInk
                     ),
                     textAlign = textAlign,
                     maxLines = 2,
@@ -1310,15 +1343,15 @@ private fun PlayerCoverStage(
                 if (track.playbackSpeed != 1.0f) {
                     Surface(
                         shape = RoundedCornerShape(999.dp),
-                        color = NestedSurface,
-                        border = BorderStroke(0.5.dp, SpecularStroke)
+                        color = badgeSurfaceColor,
+                        border = BorderStroke(0.5.dp, badgeStrokeColor)
                     ) {
                         Text(
                             text = String.format(Locale.US, "%.2fx", track.playbackSpeed),
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
                             style = MaterialTheme.typography.labelSmall.withTabularNumbers().copy(
                                 fontFamily = JetBrainsMonoFontFamily,
-                                color = effectiveAccent,
+                                color = bottomAccentInk,
                                 fontWeight = FontWeight.SemiBold
                             )
                         )
@@ -1329,7 +1362,7 @@ private fun PlayerCoverStage(
             Text(
                 text = track.artist.ifBlank { "Неизвестный артист" },
                 style = MaterialTheme.typography.titleMedium.copy(
-                    color = effectiveAccent.copy(alpha = 0.92f),
+                    color = bottomAccentInk.copy(alpha = 0.94f),
                     fontWeight = FontWeight.Medium
                 ),
                 textAlign = textAlign,
@@ -1342,7 +1375,7 @@ private fun PlayerCoverStage(
             if (track.album.isNotBlank()) {
                 Text(
                     text = track.album,
-                    style = MaterialTheme.typography.bodySmall.copy(color = TextMuted),
+                    style = MaterialTheme.typography.bodySmall.copy(color = bottomMutedInk),
                     textAlign = textAlign,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,

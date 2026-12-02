@@ -67,14 +67,12 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.FilterQuality
-import androidx.compose.ui.graphics.Paint
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.withTransform
@@ -108,6 +106,7 @@ import com.example.state.PlayerStyleConfig
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.LivingPaletteState
 import com.example.ui.theme.NestedSurface
+import com.example.ui.theme.PlayerZoneContrastTheme
 import com.example.ui.theme.SecondaryGlass
 import com.example.ui.theme.SemanticAmber
 import com.example.ui.theme.SemanticCoral
@@ -140,10 +139,19 @@ internal fun PlayerLyricsStage(
     lyricsState: PlayerLyricsUiState,
     onSeekToDisplayMs: (Long) -> Unit,
     onRefreshLyrics: () -> Unit,
-    onOpenProviderMenu: () -> Unit
+    onOpenProviderMenu: () -> Unit,
+    zoneContrastTheme: PlayerZoneContrastTheme? = null
 ) {
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
+    val isLightBottomZone = zoneContrastTheme?.isLightBottom == true
+    val stagePrimary = if (isLightBottomZone) zoneContrastTheme!!.bottomPrimary else TextPrimary
+    val stageSecondary = if (isLightBottomZone) zoneContrastTheme!!.bottomSecondary else TextSecondary
+    val stageMuted = if (isLightBottomZone) zoneContrastTheme!!.bottomMuted else TextMuted
+    val stageAccent = if (isLightBottomZone) zoneContrastTheme!!.bottomAccent else effectiveAccent
+    val stageSurface = if (isLightBottomZone) zoneContrastTheme!!.badgeSurface else NestedSurface
+    val stagePillSurface = if (isLightBottomZone) zoneContrastTheme!!.pillSurface else SecondaryGlass
+    val stageStroke = if (isLightBottomZone) zoneContrastTheme!!.pillStroke else SpecularStroke
 
     Box(
         modifier = Modifier
@@ -159,13 +167,13 @@ internal fun PlayerLyricsStage(
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     WaveLoadingDots(
-                        color = effectiveAccent,
+                        color = stageAccent,
                         timeSecondsState = livingPalette.uiTimeSecondsState,
                         modifier = Modifier.size(width = 36.dp, height = 22.dp)
                     )
                     Text(
                         text = "Поиск текста трека...",
-                        style = MaterialTheme.typography.bodyMedium.copy(color = TextSecondary)
+                        style = MaterialTheme.typography.bodyMedium.copy(color = stageSecondary)
                     )
                 }
             }
@@ -184,13 +192,34 @@ internal fun PlayerLyricsStage(
                     )
                     Text(
                         text = lyricsState.message,
-                        style = MaterialTheme.typography.bodyMedium.copy(color = TextSecondary),
+                        style = MaterialTheme.typography.bodyMedium.copy(color = stageSecondary),
                         textAlign = TextAlign.Center
                     )
-                    GraphiteGlassButton(onClick = onRefreshLyrics) {
-                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Повторить")
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = stagePillSurface,
+                        border = BorderStroke(0.75.dp, stageStroke),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(999.dp))
+                            .clickable(onClick = onRefreshLyrics)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                Icons.Default.Refresh,
+                                contentDescription = null,
+                                tint = stagePrimary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Повторить",
+                                style = MaterialTheme.typography.labelLarge.copy(color = stagePrimary)
+                            )
+                        }
                     }
                 }
             }
@@ -206,27 +235,27 @@ internal fun PlayerLyricsStage(
                         Icon(
                             imageVector = Icons.Default.Lyrics,
                             contentDescription = null,
-                            tint = TextMuted,
+                            tint = stageMuted,
                             modifier = Modifier.size(42.dp)
                         )
                         Text(
                             text = "Текст для этого трека не найден",
                             style = MaterialTheme.typography.titleMedium.copy(
-                                color = TextPrimary,
+                                color = stagePrimary,
                                 fontWeight = FontWeight.SemiBold
                             ),
                             textAlign = TextAlign.Center
                         )
                         Text(
                             text = "Можно попробовать выбрать другой источник через меню ⋮",
-                            style = MaterialTheme.typography.bodySmall.copy(color = TextMuted),
+                            style = MaterialTheme.typography.bodySmall.copy(color = stageMuted),
                             textAlign = TextAlign.Center
                         )
                         if (res.providerStatuses.isNotEmpty()) {
                             Surface(
                                 shape = RoundedCornerShape(14.dp),
-                                color = NestedSurface,
-                                border = BorderStroke(0.5.dp, SpecularStroke),
+                                color = stageSurface,
+                                border = BorderStroke(0.5.dp, stageStroke),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 Column(
@@ -240,7 +269,7 @@ internal fun PlayerLyricsStage(
                                         ) {
                                             Text(
                                                 text = provider,
-                                                style = MaterialTheme.typography.labelSmall.copy(color = TextMuted)
+                                                style = MaterialTheme.typography.labelSmall.copy(color = stageMuted)
                                             )
                                             Text(
                                                 text = status,
@@ -249,7 +278,7 @@ internal fun PlayerLyricsStage(
                                                     color = if (status.contains("403") || status.contains("429") || status.contains("Cooldown") || status.contains("Exception")) {
                                                         SemanticCoral
                                                     } else {
-                                                        TextSecondary
+                                                        stageSecondary
                                                     }
                                                 )
                                             )
@@ -259,13 +288,50 @@ internal fun PlayerLyricsStage(
                             }
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            GraphiteGlassButton(onClick = onRefreshLyrics) {
-                                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("Искать снова")
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = stagePillSurface,
+                                border = BorderStroke(0.75.dp, stageStroke),
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .clickable(onClick = onRefreshLyrics)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        Icons.Default.Refresh,
+                                        contentDescription = null,
+                                        tint = stagePrimary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = "Искать снова",
+                                        style = MaterialTheme.typography.labelLarge.copy(color = stagePrimary)
+                                    )
+                                }
                             }
-                            GraphiteGlassButton(onClick = onOpenProviderMenu) {
-                                Text("Источник")
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = stagePillSurface,
+                                border = BorderStroke(0.75.dp, stageStroke),
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .clickable(onClick = onOpenProviderMenu)
+                            ) {
+                                Box(
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = "Источник",
+                                        style = MaterialTheme.typography.labelLarge.copy(color = stagePrimary)
+                                    )
+                                }
                             }
                         }
                     }
@@ -394,7 +460,7 @@ internal fun PlayerLyricsStage(
                                         interlude = interlude,
                                         shownPositionMsState = effectivePosMsState,
                                         timeSecondsState = livingPalette.uiTimeSecondsState,
-                                        accentColor = effectiveAccent
+                                        accentColor = stageAccent
                                     )
                                 }
 
@@ -457,7 +523,11 @@ internal fun PlayerLyricsStage(
                                     } else {
                                         "Синхронный текст • Долгое нажатие — копировать"
                                     },
-                                    accentColor = effectiveAccent,
+                                    accentColor = stageAccent,
+                                    secondaryColor = stageSecondary,
+                                    mutedColor = stageMuted,
+                                    surfaceColor = stagePillSurface,
+                                    strokeColor = stageStroke,
                                     onOpenProviderMenu = onOpenProviderMenu
                                 )
                             }
@@ -485,8 +555,8 @@ internal fun PlayerLyricsStage(
                         if (showResumeAutoScroll) {
                             Surface(
                                 shape = RoundedCornerShape(999.dp),
-                                color = SheetSurface,
-                                border = BorderStroke(0.75.dp, SpecularStroke),
+                                color = if (isLightBottomZone) Color(0xE8F1F4F8) else SheetSurface,
+                                border = BorderStroke(0.75.dp, stageStroke),
                                 modifier = Modifier
                                     .align(Alignment.BottomCenter)
                                     .padding(bottom = 12.dp)
@@ -507,7 +577,7 @@ internal fun PlayerLyricsStage(
                                     text = "К текущей строке",
                                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
                                     style = MaterialTheme.typography.labelSmall.copy(
-                                        color = effectiveAccent,
+                                        color = stageAccent,
                                         fontWeight = FontWeight.SemiBold
                                     )
                                 )
@@ -527,8 +597,8 @@ internal fun PlayerLyricsStage(
                     ) {
                         Surface(
                             shape = RoundedCornerShape(18.dp),
-                            color = NestedSurface,
-                            border = BorderStroke(0.75.dp, SpecularStroke),
+                            color = stageSurface,
+                            border = BorderStroke(0.75.dp, stageStroke),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .testTag("unsynced_lyrics_banner")
@@ -544,20 +614,20 @@ internal fun PlayerLyricsStage(
                                     Icon(
                                         imageVector = Icons.Default.Info,
                                         contentDescription = null,
-                                        tint = SemanticAmber,
+                                        tint = if (isLightBottomZone) Color(0xFFB45309) else SemanticAmber,
                                         modifier = Modifier.size(18.dp)
                                     )
                                     Text(
                                         text = "Текст не синхронизирован с песней",
                                         style = MaterialTheme.typography.labelLarge.copy(
-                                            color = TextPrimary,
+                                            color = stagePrimary,
                                             fontWeight = FontWeight.SemiBold
                                         )
                                     )
                                 }
                                 Text(
                                     text = "Источник: ${formatLyricsSourceLabel(res.source)} • Прокручивайте вручную",
-                                    style = MaterialTheme.typography.bodySmall.copy(color = TextMuted)
+                                    style = MaterialTheme.typography.bodySmall.copy(color = stageMuted)
                                 )
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
@@ -565,8 +635,8 @@ internal fun PlayerLyricsStage(
                                 ) {
                                     Surface(
                                         shape = RoundedCornerShape(999.dp),
-                                        color = SecondaryGlass,
-                                        border = BorderStroke(0.5.dp, SpecularStroke),
+                                        color = stagePillSurface,
+                                        border = BorderStroke(0.5.dp, stageStroke),
                                         modifier = Modifier
                                             .clip(RoundedCornerShape(999.dp))
                                             .clickable(onClick = onRefreshLyrics)
@@ -575,15 +645,15 @@ internal fun PlayerLyricsStage(
                                             text = "Проверить таймкоды",
                                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
                                             style = MaterialTheme.typography.labelSmall.copy(
-                                                color = effectiveAccent,
+                                                color = stageAccent,
                                                 fontWeight = FontWeight.SemiBold
                                             )
                                         )
                                     }
                                     Surface(
                                         shape = RoundedCornerShape(999.dp),
-                                        color = SecondaryGlass,
-                                        border = BorderStroke(0.5.dp, SpecularStroke),
+                                        color = stagePillSurface,
+                                        border = BorderStroke(0.5.dp, stageStroke),
                                         modifier = Modifier
                                             .clip(RoundedCornerShape(999.dp))
                                             .clickable(onClick = onOpenProviderMenu)
@@ -592,7 +662,7 @@ internal fun PlayerLyricsStage(
                                             text = "Другой источник",
                                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
                                             style = MaterialTheme.typography.labelSmall.copy(
-                                                color = TextSecondary,
+                                                color = stageSecondary,
                                                 fontWeight = FontWeight.Medium
                                             )
                                         )
@@ -615,20 +685,29 @@ internal fun PlayerLyricsStage(
                             timeSecondsState = livingPalette.uiTimeSecondsState,
                             isActive = styleConfig.lyricsGradientShimmerEnabled
                         )
-                        val plainUsesOffscreenShimmer = plainGradientPainter.shimmerEnabled
-                        val plainStaticBrush = if (!plainUsesOffscreenShimmer) plainGradientPainter.staticTextBrush else null
+                        var plainLayout by remember(res.plainLyrics, plainFontSp, plainLineHeightSp, plainAlign) {
+                            mutableStateOf<TextLayoutResult?>(null)
+                        }
+                        // Paint animated gradient brush directly via MultiParagraph without Offscreen FBO or BlendMode.SrcIn
+                        // so long unsynced Genius/Musixmatch lyrics never trigger GPU FBO solid-white rectangle artifacts.
+                        val plainUsesDirectAnimatedPaint = plainGradientPainter.shimmerEnabled
+                        val plainStaticBrush = if (!plainUsesDirectAnimatedPaint) plainGradientPainter.staticTextBrush else null
                         val plainTextModifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 4.dp)
                             .let { m ->
-                                if (plainUsesOffscreenShimmer) {
-                                    m.graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
-                                        .drawWithContent {
-                                            drawContent()
-                                            with(plainGradientPainter) {
-                                                drawTextGradientFill(BlendMode.SrcIn)
-                                            }
+                                if (plainUsesDirectAnimatedPaint) {
+                                    m.drawWithContent {
+                                        val layout = plainLayout
+                                        if (layout != null) {
+                                            val brush = plainGradientPainter.obtainAnimatedBrush(size.width, size.height)
+                                            layout.multiParagraph.paint(
+                                                canvas = drawContext.canvas,
+                                                brush = brush,
+                                                alpha = 0.92f
+                                            )
                                         }
+                                    }
                                 } else {
                                     m
                                 }
@@ -639,13 +718,18 @@ internal fun PlayerLyricsStage(
                             fontWeight = FontWeight.Medium
                         )
                         val plainStyledText = when {
-                            plainUsesOffscreenShimmer -> plainBaseStyle.copy(color = Color.White.copy(alpha = 0.92f))
+                            plainUsesDirectAnimatedPaint -> plainBaseStyle.copy(color = Color.Transparent)
                             plainStaticBrush != null -> plainBaseStyle.copy(brush = plainStaticBrush, alpha = 0.92f)
                             else -> plainBaseStyle.copy(color = resolvedLyricsPalette.primaryColor.copy(alpha = 0.92f))
                         }
                         Text(
                             text = res.plainLyrics,
                             textAlign = plainAlign,
+                            onTextLayout = { layoutResult ->
+                                if (plainLayout !== layoutResult) {
+                                    plainLayout = layoutResult
+                                }
+                            },
                             style = plainStyledText,
                             modifier = plainTextModifier
                         )
@@ -653,7 +737,11 @@ internal fun PlayerLyricsStage(
                         LyricsProviderFooter(
                             source = res.source,
                             syncLabel = "Обычный текст (без таймкодов)",
-                            accentColor = effectiveAccent,
+                            accentColor = stageAccent,
+                            secondaryColor = stageSecondary,
+                            mutedColor = stageMuted,
+                            surfaceColor = stagePillSurface,
+                            strokeColor = stageStroke,
                             onOpenProviderMenu = onOpenProviderMenu
                         )
                     }
@@ -668,6 +756,10 @@ private fun LyricsProviderFooter(
     source: String,
     syncLabel: String,
     accentColor: Color,
+    secondaryColor: Color = TextSecondary,
+    mutedColor: Color = TextMuted,
+    surfaceColor: Color = SecondaryGlass,
+    strokeColor: Color = SpecularStroke,
     onOpenProviderMenu: () -> Unit
 ) {
     Row(
@@ -681,19 +773,19 @@ private fun LyricsProviderFooter(
             Text(
                 text = "Источник: ${formatLyricsSourceLabel(source)}",
                 style = MaterialTheme.typography.labelMedium.copy(
-                    color = TextSecondary,
+                    color = secondaryColor,
                     fontWeight = FontWeight.SemiBold
                 )
             )
             Text(
                 text = syncLabel,
-                style = MaterialTheme.typography.labelSmall.copy(color = TextMuted)
+                style = MaterialTheme.typography.labelSmall.copy(color = mutedColor)
             )
         }
         Surface(
             shape = RoundedCornerShape(999.dp),
-            color = SecondaryGlass,
-            border = BorderStroke(0.5.dp, SpecularStroke),
+            color = surfaceColor,
+            border = BorderStroke(0.5.dp, strokeColor),
             modifier = Modifier
                 .minimumInteractiveComponentSize()
                 .clip(RoundedCornerShape(999.dp))
@@ -892,7 +984,11 @@ private fun SyncedLyricLineRow(
         )
     }
 
-    val blurModifier = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && styleConfig.lyricsBlurLevel != LyricsBlurLevel.OFF) {
+    val blurModifier = if (
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+        styleConfig.lyricsBlurLevel != LyricsBlurLevel.OFF &&
+        targetBlurDp > 0.1f
+    ) {
         Modifier.blur(targetBlurDp.dp, BlurredEdgeTreatment.Unbounded)
     } else {
         Modifier
@@ -1060,11 +1156,15 @@ private fun SyncedLyricLineRow(
         isActive = isActive
     )
 
-    // Offscreen FBO ONLY when line needs animated sweep OR animated shimmer OR multi-stop gradient inside word-segmented pass!
+    // Offscreen FBO ONLY when line needs animated karaoke/fluid sweep or multi-stop gradient inside word-segmented pass!
     val needsOffscreenForeground = useKaraokeSweep ||
-        gradientPainter.shimmerEnabled ||
         (isWordSegmentedActive && gradientPainter.requiresShaderFill)
-    val staticTextBrush = if (!needsOffscreenForeground && isActive) gradientPainter.staticTextBrush else null
+    val directAnimatedBrushPaint = !needsOffscreenForeground && !isWordSegmentedActive && gradientPainter.shimmerEnabled
+    val staticTextBrush = if (!needsOffscreenForeground && !directAnimatedBrushPaint && isActive) {
+        gradientPainter.staticTextBrush
+    } else {
+        null
+    }
     val beamGlintColor = remember(resolvedPalette.isDarkText, resolvedPalette.glowColor) {
         if (resolvedPalette.isDarkText) {
             resolvedPalette.glowColor.copy(alpha = 0.22f)
@@ -1078,7 +1178,7 @@ private fun SyncedLyricLineRow(
         ceil(activeGlowAssets?.maxUnscaledPadPx ?: 0f).toInt().coerceAtLeast(0)
     }
 
-    val lineSweepLayerPaint = remember { Paint() }
+    val lineGlowSweepRenderer = remember { LineGlowSweepRenderer() }
 
     Box(modifier = rowBaseModifier) {
         if (showGlowLayer && activeGlowAssets != null && (
@@ -1092,9 +1192,12 @@ private fun SyncedLyricLineRow(
             val lineGlowBitmaps = activeGlowAssets.lineBitmaps
             val whiteGlowBitmap = activeGlowAssets.whiteBitmap
             val coloredGradientGlowBitmap = activeGlowAssets.coloredBitmap
-            val glowNeedsOffscreen = useKaraokeSweep ||
-                !lineGlowBitmaps.isNullOrEmpty() ||
-                (!isSingleGlowColor && (!wordGlowBitmaps.isNullOrEmpty() || glowGradientPainter.shimmerEnabled))
+            val glowNeedsOffscreen = !isSingleGlowColor && (
+                !wordGlowBitmaps.isNullOrEmpty() ||
+                    !lineGlowBitmaps.isNullOrEmpty() ||
+                    (whiteGlowBitmap != null && coloredGradientGlowBitmap == null) ||
+                    glowGradientPainter.shimmerEnabled
+                )
             // Outset Canvas beyond row bounds without altering LazyColumn item size so Offscreen FBO never clips glow into a rectangle
             val glowCanvasModifier = Modifier
                 .matchParentSize()
@@ -1161,7 +1264,7 @@ private fun SyncedLyricLineRow(
                                 image = bmp.image,
                                 dstOffset = IntOffset(dstX, dstY),
                                 dstSize = IntSize(dstW, dstH),
-                                alpha = if (isSingleGlowColor) wAlpha else p.coerceIn(0f, 1f),
+                                alpha = wAlpha,
                                 filterQuality = FilterQuality.High,
                                 colorFilter = if (isSingleGlowColor) {
                                     ColorFilter.tint(glowColors.first(), BlendMode.Modulate)
@@ -1175,7 +1278,6 @@ private fun SyncedLyricLineRow(
                         with(glowGradientPainter) {
                             drawTextGradientFill(BlendMode.SrcIn)
                         }
-                        drawRect(color = Color.Black.copy(alpha = glowAlpha), blendMode = BlendMode.DstIn)
                     }
                 } else if (!lineGlowBitmaps.isNullOrEmpty()) {
                     val continuousProgress = if (useKaraokeSweep) {
@@ -1191,11 +1293,7 @@ private fun SyncedLyricLineRow(
                     }
                     val beamPx = continuousProgress.coerceIn(0f, 1f) * totalLineWidth.coerceAtLeast(1f)
                     val halfFeather = (featherPx * 0.5f).coerceAtLeast(6f)
-                    val tintFilter = if (isSingleGlowColor) {
-                        ColorFilter.tint(glowColors.first(), BlendMode.Modulate)
-                    } else {
-                        null
-                    }
+                    val singleTintColor = if (isSingleGlowColor) glowColors.first() else null
                     var accWidth = 0f
                     for (lg in lineGlowBitmaps) {
                         if (lg.visLine >= lineCount) continue
@@ -1210,56 +1308,33 @@ private fun SyncedLyricLineRow(
 
                         val bmp = lg.bitmap
                         val pad = bmp.unscaledPadPx
-                        val dstX = (textOriginX - pad).roundToInt()
-                        val dstY = (textOriginY + lg.lineTop - pad).roundToInt()
-                        val dstW = ceil(bmp.image.width / bmp.scale).toInt().coerceAtLeast(1)
-                        val dstH = ceil(bmp.image.height / bmp.scale).toInt().coerceAtLeast(1)
-
-                        if (!useKaraokeSweep || continuousProgress >= 0.9995f || beamPx >= lineEndPx) {
-                            drawImage(
-                                image = bmp.image,
-                                dstOffset = IntOffset(dstX, dstY),
-                                dstSize = IntSize(dstW, dstH),
-                                alpha = 1f,
-                                filterQuality = FilterQuality.High,
-                                colorFilter = tintFilter
+                        val dstX = textOriginX - pad
+                        val dstY = textOriginY + lg.lineTop - pad
+                        val isFullLine = !useKaraokeSweep || continuousProgress >= 0.9995f || beamPx >= lineEndPx
+                        if (isFullLine) {
+                            lineGlowSweepRenderer.drawBitmap(
+                                drawScope = this,
+                                bmp = bmp,
+                                dstX = dstX,
+                                dstY = dstY,
+                                alpha = glowAlpha,
+                                tintColor = singleTintColor
                             )
                         } else {
                             val localFrac = ((beamPx - lineStartPx) / lineW).coerceIn(0f, 1f)
                             val isRtl = layout.getParagraphDirection(lg.visLine) == ResolvedTextDirection.Rtl
                             val edgeX = if (isRtl) lineRight - lineW * localFrac else lineLeft + lineW * localFrac
-                            val bandTop = dstY.toFloat().coerceAtLeast(0f)
-                            val bandBottom = (dstY + dstH).toFloat().coerceAtMost(size.height)
-                            val bandHeight = (bandBottom - bandTop).coerceAtLeast(1f)
-                            drawContext.canvas.saveLayer(
-                                Rect(0f, bandTop, size.width, bandBottom),
-                                lineSweepLayerPaint
+                            lineGlowSweepRenderer.drawBitmap(
+                                drawScope = this,
+                                bmp = bmp,
+                                dstX = dstX,
+                                dstY = dstY,
+                                alpha = glowAlpha,
+                                tintColor = singleTintColor,
+                                sweepEdgeX = edgeX,
+                                halfFeather = halfFeather,
+                                isRtl = isRtl
                             )
-                            try {
-                                drawImage(
-                                    image = bmp.image,
-                                    dstOffset = IntOffset(dstX, dstY),
-                                    dstSize = IntSize(dstW, dstH),
-                                    alpha = 1f,
-                                    filterQuality = FilterQuality.High,
-                                    colorFilter = tintFilter
-                                )
-                                val maskBrush = glowSweepShaderCache.obtainMaskBrush(
-                                    sungArgb = Color.Black.toArgb(),
-                                    unsungArgb = 0,
-                                    halfFeather = halfFeather,
-                                    edgeX = edgeX,
-                                    isRtl = isRtl
-                                )
-                                drawRect(
-                                    brush = maskBrush,
-                                    topLeft = Offset(0f, bandTop),
-                                    size = Size(size.width, bandHeight),
-                                    blendMode = BlendMode.DstIn
-                                )
-                            } finally {
-                                drawContext.canvas.restore()
-                            }
                         }
                     }
                     if (!isSingleGlowColor) {
@@ -1267,49 +1342,69 @@ private fun SyncedLyricLineRow(
                             drawTextGradientFill(BlendMode.SrcIn)
                         }
                     }
-                    drawRect(color = Color.Black.copy(alpha = glowAlpha), blendMode = BlendMode.DstIn)
                 } else {
                     val bmp = coloredGradientGlowBitmap ?: whiteGlowBitmap ?: return@Canvas
                     val pad = bmp.unscaledPadPx
-                    val dstX = (textOriginX - pad).roundToInt()
-                    val dstY = (textOriginY - pad).roundToInt()
-                    val dstW = ceil(bmp.image.width / bmp.scale).toInt().coerceAtLeast(1)
-                    val dstH = ceil(bmp.image.height / bmp.scale).toInt().coerceAtLeast(1)
                     val useTint = (bmp === whiteGlowBitmap) && isSingleGlowColor
-                    val useSrcInGradient = (bmp === whiteGlowBitmap) && !isSingleGlowColor
+                    val singleTintColor = if (useTint) glowColors.first() else null
+                    val needsGradientSrcIn = !isSingleGlowColor &&
+                        ((bmp === whiteGlowBitmap) || glowGradientPainter.shimmerEnabled)
 
-                    drawImage(
-                        image = bmp.image,
-                        dstOffset = IntOffset(dstX, dstY),
-                        dstSize = IntSize(dstW, dstH),
-                        alpha = if (useKaraokeSweep || useSrcInGradient) 1f else glowAlpha,
-                        filterQuality = FilterQuality.High,
-                        colorFilter = if (useTint) {
-                            ColorFilter.tint(glowColors.first(), BlendMode.Modulate)
+                    if (useKaraokeSweep) {
+                        val continuousProgress = schedule.evalContinuousProgress(effectivePosMsState.value)
+                        if (continuousProgress <= 0.0005f) return@Canvas
+                        val dstX = textOriginX - pad
+                        val dstY = textOriginY - pad
+                        if (continuousProgress >= 0.9995f || layout.lineCount <= 0) {
+                            lineGlowSweepRenderer.drawBitmap(
+                                drawScope = this,
+                                bmp = bmp,
+                                dstX = dstX,
+                                dstY = dstY,
+                                alpha = glowAlpha,
+                                tintColor = singleTintColor
+                            )
                         } else {
-                            null
+                            val halfFeather = (featherPx * 0.5f).coerceAtLeast(6f)
+                            val lineLeft = textOriginX + layout.getLineLeft(0)
+                            val lineRight = textOriginX + layout.getLineRight(0)
+                            val lineW = (lineRight - lineLeft).coerceAtLeast(1f)
+                            val isRtl = layout.getParagraphDirection(0) == ResolvedTextDirection.Rtl
+                            val edgeX = if (isRtl) lineRight - lineW * continuousProgress else lineLeft + lineW * continuousProgress
+                            lineGlowSweepRenderer.drawBitmap(
+                                drawScope = this,
+                                bmp = bmp,
+                                dstX = dstX,
+                                dstY = dstY,
+                                alpha = glowAlpha,
+                                tintColor = singleTintColor,
+                                sweepEdgeX = edgeX,
+                                halfFeather = halfFeather,
+                                isRtl = isRtl
+                            )
                         }
-                    )
-                    if (useSrcInGradient) {
+                    } else {
+                        val dstX = (textOriginX - pad).roundToInt()
+                        val dstY = (textOriginY - pad).roundToInt()
+                        val dstW = ceil(bmp.image.width / bmp.scale).toInt().coerceAtLeast(1)
+                        val dstH = ceil(bmp.image.height / bmp.scale).toInt().coerceAtLeast(1)
+                        drawImage(
+                            image = bmp.image,
+                            dstOffset = IntOffset(dstX, dstY),
+                            dstSize = IntSize(dstW, dstH),
+                            alpha = glowAlpha,
+                            filterQuality = FilterQuality.High,
+                            colorFilter = if (useTint) {
+                                ColorFilter.tint(glowColors.first(), BlendMode.Modulate)
+                            } else {
+                                null
+                            }
+                        )
+                    }
+                    if (needsGradientSrcIn) {
                         with(glowGradientPainter) {
                             drawTextGradientFill(BlendMode.SrcIn)
                         }
-                        if (!useKaraokeSweep) {
-                            drawRect(color = Color.Black.copy(alpha = glowAlpha), blendMode = BlendMode.DstIn)
-                        }
-                    }
-                    if (useKaraokeSweep) {
-                        drawKaraokeBeamSweepMask(
-                            textLayout = layout,
-                            continuousProgress = schedule.evalContinuousProgress(effectivePosMsState.value),
-                            sungAlpha = glowAlpha,
-                            unsungAlpha = 0f,
-                            featherPx = featherPx,
-                            glintColor = Color.Transparent,
-                            shaderCache = glowSweepShaderCache,
-                            padLeftPx = textOriginX,
-                            padTopPx = textOriginY
-                        )
                     }
                 }
             }
@@ -1428,6 +1523,23 @@ private fun SyncedLyricLineRow(
                     }
             }
 
+            directAnimatedBrushPaint -> {
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp)
+                    .then(foregroundAlphaModifier)
+                    .drawWithContent {
+                        val layout = foregroundLayout
+                        if (layout != null) {
+                            val brush = gradientPainter.obtainAnimatedBrush(size.width, size.height)
+                            layout.multiParagraph.paint(
+                                canvas = drawContext.canvas,
+                                brush = brush
+                            )
+                        }
+                    }
+            }
+
             else -> {
                 Modifier
                     .fillMaxWidth()
@@ -1442,7 +1554,7 @@ private fun SyncedLyricLineRow(
             fontWeight = textWeight
         )
         val resolvedStyle = when {
-            isWordSegmentedActive -> baseTextStyle.copy(color = Color.Transparent)
+            isWordSegmentedActive || directAnimatedBrushPaint -> baseTextStyle.copy(color = Color.Transparent)
             needsOffscreenForeground -> baseTextStyle.copy(
                 color = if (gradientPainter.requiresShaderFill) Color.White else resolvedPalette.primaryColor
             )

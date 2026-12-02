@@ -1,8 +1,12 @@
 package com.example.ui.components
 
 import android.graphics.Bitmap
+import android.graphics.BitmapShader
+import android.graphics.ComposeShader
 import android.graphics.LinearGradient
 import android.graphics.Matrix
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffColorFilter
 import android.graphics.Shader as AndroidShader
 import androidx.compose.ui.MotionDurationScale
 import androidx.compose.ui.geometry.Offset
@@ -16,6 +20,7 @@ import androidx.compose.ui.graphics.ShaderBrush
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.ContentDrawScope
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.style.ResolvedTextDirection
@@ -336,6 +341,104 @@ internal class SweepMaskShaderCache {
     }
 }
 
+/**
+ * Draws pre-blurred glow bitmaps with optional horizontal sweep mask using native ComposeShader(DST_IN)
+ * and PorterDuffColorFilter(MULTIPLY) — zero nested saveLayer, zero Offscreen FBO for single-color glow,
+ * and zero BlendMode.DstIn black-backing hardware artifacts.
+ */
+internal class LineGlowSweepRenderer {
+    private val nativePaint = android.graphics.Paint(
+        android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.FILTER_BITMAP_FLAG
+    ).apply {
+        isFilterBitmap = true
+        isAntiAlias = true
+    }
+    private val bmpMatrix = Matrix()
+    private val maskMatrix = Matrix()
+    private var cachedMaskFeather = -1f
+    private var maskShader: LinearGradient? = null
+    private var cachedTintArgb = Int.MIN_VALUE
+    private var cachedColorFilter: PorterDuffColorFilter? = null
+
+    fun drawBitmap(
+        drawScope: DrawScope,
+        bmp: PreBlurredGlowBitmap,
+        dstX: Float,
+        dstY: Float,
+        alpha: Float,
+        tintColor: Color?,
+        sweepEdgeX: Float? = null,
+        halfFeather: Float = 0f,
+        isRtl: Boolean = false
+    ) {
+        val clampedAlpha = alpha.coerceIn(0f, 1f)
+        if (clampedAlpha <= 0.002f) return
+        val dstW = ceil(bmp.image.width / bmp.scale).coerceAtLeast(1f)
+        val dstH = ceil(bmp.image.height / bmp.scale).coerceAtLeast(1f)
+        val invScale = 1f / bmp.scale.coerceAtLeast(0.01f)
+        bmpMatrix.reset()
+        bmpMatrix.setScale(invScale, invScale)
+        bmpMatrix.postTranslate(dstX, dstY)
+        val bShader = bmp.bitmapShader
+        bShader.setLocalMatrix(bmpMatrix)
+
+        val shaderToUse: AndroidShader = if (sweepEdgeX != null) {
+            val safeFeather = halfFeather.coerceAtLeast(6f)
+            var mShader = maskShader
+            if (mShader == null || abs(safeFeather - cachedMaskFeather) > 0.5f) {
+                mShader = LinearGradient(
+                    -safeFeather,
+                    0f,
+                    safeFeather,
+                    0f,
+                    intArrayOf(android.graphics.Color.BLACK, android.graphics.Color.TRANSPARENT),
+                    null,
+                    AndroidShader.TileMode.CLAMP
+                )
+                maskShader = mShader
+                cachedMaskFeather = safeFeather
+            }
+            maskMatrix.reset()
+            if (isRtl) {
+                maskMatrix.setScale(-1f, 1f)
+                maskMatrix.postTranslate(sweepEdgeX, 0f)
+            } else {
+                maskMatrix.setTranslate(sweepEdgeX, 0f)
+            }
+            mShader.setLocalMatrix(maskMatrix)
+            ComposeShader(bShader, mShader, PorterDuff.Mode.DST_IN)
+        } else {
+            bShader
+        }
+
+        val targetTintArgb = if (tintColor != null) {
+            tintColor.toArgb() or 0xFF000000.toInt()
+        } else {
+            Int.MIN_VALUE
+        }
+        if (targetTintArgb != cachedTintArgb) {
+            cachedTintArgb = targetTintArgb
+            cachedColorFilter = if (targetTintArgb != Int.MIN_VALUE) {
+                PorterDuffColorFilter(targetTintArgb, PorterDuff.Mode.MULTIPLY)
+            } else {
+                null
+            }
+        }
+
+        nativePaint.shader = shaderToUse
+        nativePaint.colorFilter = cachedColorFilter
+        nativePaint.alpha = (clampedAlpha * 255f).roundToInt().coerceIn(0, 255)
+
+        drawScope.drawContext.canvas.nativeCanvas.drawRect(
+            dstX,
+            dstY,
+            dstX + dstW,
+            dstY + dstH,
+            nativePaint
+        )
+    }
+}
+
 internal class LetterCascadeVisualLine(
     val top: Float,
     val bottom: Float,
@@ -505,11 +608,16 @@ internal class WordCascadeGeometry(
 
 internal class PreBlurredGlowBitmap(
     val image: ImageBitmap,
+    val androidBitmap: Bitmap,
     val unscaledPadPx: Float,
     val scale: Float,
     val textWidthPx: Float,
     val textHeightPx: Float
-)
+) {
+    val bitmapShader: BitmapShader by lazy {
+        BitmapShader(androidBitmap, AndroidShader.TileMode.CLAMP, AndroidShader.TileMode.CLAMP)
+    }
+}
 
 internal class PreBlurredWordGlowBitmap(
     val slice: WordSliceRect,
@@ -950,6 +1058,7 @@ internal fun finishGlowSeedBlur(seed: GlowBitmapSeed): PreBlurredGlowBitmap {
 
     return PreBlurredGlowBitmap(
         image = seed.bitmap.asImageBitmap(),
+        androidBitmap = seed.bitmap,
         unscaledPadPx = metrics.unscaledPadPx,
         scale = metrics.scale,
         textWidthPx = seed.textW,

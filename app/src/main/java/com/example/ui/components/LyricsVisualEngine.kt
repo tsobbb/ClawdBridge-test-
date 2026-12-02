@@ -714,7 +714,11 @@ internal fun resolveLyricsPalette(
         }
     }
 
-    fun guardColorForBackdrop(raw: Color, forceDark: Boolean? = null): Color {
+    fun guardColorForBackdrop(
+        raw: Color,
+        forceDark: Boolean? = null,
+        allowPolarityFlip: Boolean = true
+    ): Color {
         if (!adaptiveContrast) return raw
         val targetDark = forceDark ?: prefersDarkOnBackdrop
         val minReq = if (forceDark == null) targetWcagContrast else targetWcagContrast
@@ -722,7 +726,8 @@ internal fun resolveLyricsPalette(
             candidate = raw,
             backdropSamples = backdropSamples,
             minContrast = minReq,
-            preferDark = targetDark
+            preferDark = targetDark,
+            allowPolarityFlip = allowPolarityFlip
         )
     }
 
@@ -738,11 +743,13 @@ internal fun resolveLyricsPalette(
             return baseCandidate to 0.30f
         }
 
+        // Preserve active text polarity: never flip inactive lines to Color.White when active text is dark
         val guardedInactive = ensureContrastOklch(
             candidate = baseCandidate,
             backdropSamples = backdropSamples,
             minContrast = if (effectiveGuard == LyricsReadabilityGuard.AUTO) 4.5f else 3.2f,
-            preferDark = isDark
+            preferDark = isDark,
+            allowPolarityFlip = false
         )
         val minBlendedTarget = if (effectiveGuard == LyricsReadabilityGuard.AUTO) 2.30f else 1.85f
         val maxFloorAlpha = if (effectiveGuard == LyricsReadabilityGuard.AUTO) 0.58f else 0.46f
@@ -856,7 +863,11 @@ internal fun resolveLyricsPalette(
             }
             val chosenRaw = when (styleConfig.lyricsCoverAccentTone) {
                 LyricsCoverAccentTone.DARK -> {
-                    if (adaptiveContrast) guardColorForBackdrop(darkCandidate, forceDark = true) else darkCandidate
+                    if (adaptiveContrast) {
+                        guardColorForBackdrop(darkCandidate, forceDark = true, allowPolarityFlip = false)
+                    } else {
+                        darkCandidate
+                    }
                 }
                 LyricsCoverAccentTone.VIBRANT -> {
                     guardColorForBackdrop(vibrantCandidate, forceDark = prefersDarkOnBackdrop)
@@ -1205,31 +1216,32 @@ internal class LyricsGradientPainter(
 
     private fun obtainLinearShader(w: Float, h: Float): Pair<LinearGradient, ShaderBrush> {
         val span = max(w * 0.92f, 120f)
+        val diagY = min(h, w * 1.4f) * 0.35f
         val existing = cachedLinearShader
         val existingBrush = cachedShaderBrush
-        if (existing != null && existingBrush != null && abs(span - cachedSpan) < 1f && abs(h - cachedHeight) < 1f) {
+        if (existing != null && existingBrush != null && abs(span - cachedSpan) < 1f && abs(diagY - cachedHeight) < 1f) {
             return existing to existingBrush
         }
         val grad = LinearGradient(
             0f,
             0f,
             span,
-            h * 0.35f,
+            diagY,
             mirrorStopArgb,
             null,
             Shader.TileMode.MIRROR
         )
         val brush = ShaderBrush(grad)
         cachedSpan = span
-        cachedHeight = h
+        cachedHeight = diagY
         cachedLinearShader = grad
         cachedShaderBrush = brush
         return grad to brush
     }
 
-    fun DrawScope.drawTextGradientFill(blendMode: BlendMode = BlendMode.SrcIn) {
-        val w = size.width.coerceAtLeast(1f)
-        val h = size.height.coerceAtLeast(1f)
+    fun obtainAnimatedBrush(widthPx: Float, heightPx: Float): ShaderBrush {
+        val w = widthPx.coerceAtLeast(1f)
+        val h = heightPx.coerceAtLeast(1f)
         val (shader, brush) = obtainLinearShader(w, h)
         if (shimmerEnabled) {
             // Read timeSecondsState ONLY in draw phase and shift gradient via Shader.setLocalMatrix (zero allocations)
@@ -1242,6 +1254,11 @@ internal class LyricsGradientPainter(
             shaderMatrix.reset()
             shader.setLocalMatrix(shaderMatrix)
         }
+        return brush
+    }
+
+    fun DrawScope.drawTextGradientFill(blendMode: BlendMode = BlendMode.SrcIn) {
+        val brush = obtainAnimatedBrush(size.width, size.height)
         drawRect(brush = brush, blendMode = blendMode)
     }
 }

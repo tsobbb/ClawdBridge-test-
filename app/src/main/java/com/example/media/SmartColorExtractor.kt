@@ -704,25 +704,63 @@ object ArtworkBlurHelper {
     data class TextureLuminanceMetrics(
         val meanLuminance: Float,
         val brightFraction: Float,
-        val peakLuminance: Float
+        val peakLuminance: Float,
+        val topMeanLuminance: Float = meanLuminance,
+        val topBrightFraction: Float = brightFraction,
+        val bottomMeanLuminance: Float = meanLuminance,
+        val bottomBrightFraction: Float = brightFraction
     )
 
     data class AppleBackdropTexture(
         val bitmap: Bitmap,
         val meanLuminance: Float,
         val brightFraction: Float,
-        val peakLuminance: Float
+        val peakLuminance: Float,
+        val topMeanLuminance: Float = meanLuminance,
+        val topBrightFraction: Float = brightFraction,
+        val bottomMeanLuminance: Float = meanLuminance,
+        val bottomBrightFraction: Float = brightFraction
     )
 
-    fun measureTextureLuminance(pixels: IntArray): TextureLuminanceMetrics {
+    fun measureTextureLuminance(
+        pixels: IntArray,
+        width: Int = 0,
+        height: Int = 0
+    ): TextureLuminanceMetrics {
         if (pixels.isEmpty()) {
             return TextureLuminanceMetrics(meanLuminance = 0f, brightFraction = 0f, peakLuminance = 0f)
         }
+        val inferredSide = if (width <= 0 || height <= 0) {
+            val s = kotlin.math.sqrt(pixels.size.toDouble()).toInt()
+            if (s * s == pixels.size && s >= 16) s else 0
+        } else {
+            0
+        }
+        val w = if (width > 0 && height > 0) width else inferredSide
+        val h = if (width > 0 && height > 0) height else inferredSide
+        val hasGrid = w > 0 && h > 0 && pixels.size >= w * h
+
+        val topMinY = (h * 0.06f).toInt()
+        val topMaxY = (h * 0.30f).toInt()
+        val botMinY = (h * 0.54f).toInt()
+        val botMaxY = (h * 0.94f).toInt()
+        val centerMinX = (w * 0.16f).toInt()
+        val centerMaxX = (w * 0.84f).toInt()
+
         var sumLum = 0.0
         var brightCount = 0
         var opaqueWeightCount = 0
         var maxLum = 0f
-        for (p in pixels) {
+
+        var topSum = 0.0
+        var topBright = 0
+        var topCount = 0
+        var botSum = 0.0
+        var botBright = 0
+        var botCount = 0
+
+        for (i in pixels.indices) {
+            val p = pixels[i]
             val a = ((p ushr 24) and 0xFF) / 255f
             if (a < 0.25f) continue
             val r = ((p ushr 16) and 0xFF) / 255f
@@ -733,14 +771,41 @@ object ArtworkBlurHelper {
             opaqueWeightCount++
             if (lum >= 0.56f) brightCount++
             if (lum > maxLum) maxLum = lum
+
+            if (hasGrid && i < w * h) {
+                val y = i / w
+                val x = i % w
+                if (x in centerMinX..centerMaxX) {
+                    if (y in topMinY..topMaxY) {
+                        topSum += lum
+                        topCount++
+                        if (lum >= 0.50f) topBright++
+                    } else if (y in botMinY..botMaxY) {
+                        botSum += lum
+                        botCount++
+                        if (lum >= 0.50f) botBright++
+                    }
+                }
+            }
         }
         if (opaqueWeightCount == 0) {
             return TextureLuminanceMetrics(meanLuminance = 0f, brightFraction = 0f, peakLuminance = 0f)
         }
+        val overallMean = (sumLum / opaqueWeightCount).toFloat().coerceIn(0f, 1f)
+        val overallBright = (brightCount.toFloat() / opaqueWeightCount.toFloat()).coerceIn(0f, 1f)
+        val topMean = if (topCount >= 16) (topSum / topCount).toFloat().coerceIn(0f, 1f) else overallMean
+        val topBrightFrac = if (topCount >= 16) (topBright.toFloat() / topCount.toFloat()).coerceIn(0f, 1f) else overallBright
+        val botMean = if (botCount >= 16) (botSum / botCount).toFloat().coerceIn(0f, 1f) else overallMean
+        val botBrightFrac = if (botCount >= 16) (botBright.toFloat() / botCount.toFloat()).coerceIn(0f, 1f) else overallBright
+
         return TextureLuminanceMetrics(
-            meanLuminance = (sumLum / opaqueWeightCount).toFloat().coerceIn(0f, 1f),
-            brightFraction = (brightCount.toFloat() / opaqueWeightCount.toFloat()).coerceIn(0f, 1f),
-            peakLuminance = maxLum
+            meanLuminance = overallMean,
+            brightFraction = overallBright,
+            peakLuminance = maxLum,
+            topMeanLuminance = topMean,
+            topBrightFraction = topBrightFrac,
+            bottomMeanLuminance = botMean,
+            bottomBrightFraction = botBrightFrac
         )
     }
 
@@ -820,7 +885,7 @@ object ArtworkBlurHelper {
             ditherAmplitude255 = 0.75f,
             onStepCheck = onStepCheck
         )
-        val lumMetrics = measureTextureLuminance(outPixels)
+        val lumMetrics = measureTextureLuminance(outPixels, totalSize, totalSize)
 
         val outBitmap = Bitmap.createBitmap(totalSize, totalSize, Bitmap.Config.ARGB_8888)
         outBitmap.setPixels(outPixels, 0, totalSize, 0, 0, totalSize, totalSize)
@@ -828,7 +893,11 @@ object ArtworkBlurHelper {
             bitmap = outBitmap,
             meanLuminance = lumMetrics.meanLuminance,
             brightFraction = lumMetrics.brightFraction,
-            peakLuminance = lumMetrics.peakLuminance
+            peakLuminance = lumMetrics.peakLuminance,
+            topMeanLuminance = lumMetrics.topMeanLuminance,
+            topBrightFraction = lumMetrics.topBrightFraction,
+            bottomMeanLuminance = lumMetrics.bottomMeanLuminance,
+            bottomBrightFraction = lumMetrics.bottomBrightFraction
         )
     }
 

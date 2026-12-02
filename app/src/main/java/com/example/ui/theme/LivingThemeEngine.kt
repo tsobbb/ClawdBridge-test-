@@ -58,6 +58,7 @@ import com.example.media.ArtworkBlurHelper
 import com.example.model.NowPlayingData
 import com.example.state.BackgroundStyle
 import com.example.state.BackgroundVibrancy
+import com.example.state.PlayerBackgroundMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
@@ -393,6 +394,10 @@ data class LivingPaletteState(
     val backdropMeanLuminance: Float = 0.18f,
     val backdropBrightFraction: Float = 0f,
     val backdropPeakLuminance: Float = 0.30f,
+    val backdropTopMeanLuminance: Float = backdropMeanLuminance,
+    val backdropTopBrightFraction: Float = backdropBrightFraction,
+    val backdropBottomMeanLuminance: Float = backdropMeanLuminance,
+    val backdropBottomBrightFraction: Float = backdropBrightFraction,
     internal val uiTimeSecondsState: State<Float>,
     internal val bgTimeSecondsState: State<Float>,
     internal val cloudColorStates: List<State<Color>>,
@@ -585,17 +590,21 @@ fun rememberLivingPaletteState(
         val image: ImageBitmap?,
         val meanLuminance: Float,
         val brightFraction: Float,
-        val peakLuminance: Float
+        val peakLuminance: Float,
+        val topMeanLuminance: Float,
+        val topBrightFraction: Float,
+        val bottomMeanLuminance: Float,
+        val bottomBrightFraction: Float
     )
     val preparedAppleTexture by produceState<PreparedAppleTextureState>(
-        initialValue = PreparedAppleTextureState(null, 0.18f, 0f, 0.30f),
+        initialValue = PreparedAppleTextureState(null, 0.18f, 0f, 0.30f, 0.18f, 0f, 0.18f, 0f),
         key1 = artworkBitmap,
         key2 = isTrackActive,
         key3 = appleSaturationSteps
     ) {
         val bmp = artworkBitmap?.takeIf { !it.isRecycled }
         value = if (!isTrackActive || bmp == null) {
-            PreparedAppleTextureState(null, 0.18f, 0f, 0.30f)
+            PreparedAppleTextureState(null, 0.18f, 0f, 0.30f, 0.18f, 0f, 0.18f, 0f)
         } else {
             withContext(Dispatchers.Default) {
                 runCatching {
@@ -611,10 +620,14 @@ fun rememberLivingPaletteState(
                         image = tex.bitmap.asImageBitmap(),
                         meanLuminance = tex.meanLuminance,
                         brightFraction = tex.brightFraction,
-                        peakLuminance = tex.peakLuminance
+                        peakLuminance = tex.peakLuminance,
+                        topMeanLuminance = tex.topMeanLuminance,
+                        topBrightFraction = tex.topBrightFraction,
+                        bottomMeanLuminance = tex.bottomMeanLuminance,
+                        bottomBrightFraction = tex.bottomBrightFraction
                     )
                 }.getOrElse {
-                    PreparedAppleTextureState(null, 0.18f, 0f, 0.30f)
+                    PreparedAppleTextureState(null, 0.18f, 0f, 0.30f, 0.18f, 0f, 0.18f, 0f)
                 }
             }
         }
@@ -741,6 +754,10 @@ fun rememberLivingPaletteState(
         backdropMeanLuminance = preparedAppleTexture.meanLuminance,
         backdropBrightFraction = preparedAppleTexture.brightFraction,
         backdropPeakLuminance = preparedAppleTexture.peakLuminance,
+        backdropTopMeanLuminance = preparedAppleTexture.topMeanLuminance,
+        backdropTopBrightFraction = preparedAppleTexture.topBrightFraction,
+        backdropBottomMeanLuminance = preparedAppleTexture.bottomMeanLuminance,
+        backdropBottomBrightFraction = preparedAppleTexture.bottomBrightFraction,
         uiTimeSecondsState = uiTimeSecondsState,
         bgTimeSecondsState = bgTimeSecondsState,
         cloudColorStates = cloudStates,
@@ -2618,4 +2635,329 @@ private fun DrawScope.drawSoftCloud(
         )
     }
 }
+
+@Immutable
+data class PlayerZoneContrastTheme(
+    val isLightTop: Boolean,
+    val isLightBottom: Boolean,
+    val topPrimary: Color,
+    val topSecondary: Color,
+    val topMuted: Color,
+    val topAccent: Color,
+    val topSurface: Color,
+    val topStroke: Color,
+    val bottomPrimary: Color,
+    val bottomSecondary: Color,
+    val bottomMuted: Color,
+    val bottomAccent: Color,
+    val seekTrackInactive: Color,
+    val pillSurface: Color,
+    val pillActiveSurface: Color,
+    val pillStroke: Color,
+    val pillActiveStroke: Color,
+    val badgeSurface: Color,
+    val badgeStroke: Color,
+    val playButtonBg: Color,
+    val playButtonIcon: Color,
+    val playButtonBorder: Color
+)
+
+private fun srgbChannelLin(c: Float): Float {
+    val v = c.coerceIn(0f, 1f)
+    return if (v <= 0.04045f) v / 12.92f else ((v + 0.055f) / 1.055f).pow(2.4f)
+}
+
+private fun zoneRelativeLuma(c: Color): Float =
+    (0.2126f * c.red + 0.7152f * c.green + 0.0722f * c.blue).coerceIn(0f, 1f)
+
+private fun zoneWcagContrast(c1: Color, c2: Color): Float {
+    val l1 = (0.2126f * srgbChannelLin(c1.red) + 0.7152f * srgbChannelLin(c1.green) + 0.0722f * srgbChannelLin(c1.blue)).coerceIn(0f, 1f)
+    val l2 = (0.2126f * srgbChannelLin(c2.red) + 0.7152f * srgbChannelLin(c2.green) + 0.0722f * srgbChannelLin(c2.blue)).coerceIn(0f, 1f)
+    val hi = max(l1, l2)
+    val lo = min(l1, l2)
+    return ((hi + 0.05f) / (lo + 0.05f)).coerceIn(1f, 21f)
+}
+
+internal fun darkenAccentForLightBackdrop(accent: Color): Color {
+    val lightPaperRef = Color(0xFFCDD2DA)
+    if (zoneWcagContrast(accent, lightPaperRef) >= 4.6f && zoneRelativeLuma(accent) <= 0.34f) {
+        return accent
+    }
+    val lch = ContrastGuard.rgbToOklch(accent.toRgb24())
+    if (lch.c < 0.03f) {
+        return Color(0xFF14161D)
+    }
+    val startL = min(lch.l, 0.44f)
+    for (step in 0..14) {
+        val t = step / 14f
+        val tryL = (startL * (1f - t) + 0.14f * t).coerceIn(0.14f, 0.44f)
+        val tryC = lch.c.coerceIn(0.06f, 0.24f)
+        val cand = ContrastGuard.oklchToRgb(tryL, tryC, lch.h).toComposeColor()
+        if (zoneWcagContrast(cand, lightPaperRef) >= 4.6f && zoneRelativeLuma(cand) <= 0.34f) {
+            return cand
+        }
+    }
+    return Color(0xFF14161D)
+}
+
+/**
+ * Pure-JVM independent top & bottom contrast polarity resolver for the fullscreen player.
+ * Keeps top bar white when the top half is dark, while switching lower metadata, seekbar,
+ * transport buttons, and bottom action pills to crisp dark ink whenever the lower backdrop is bright
+ * (and switches both zones when the whole backdrop is bright).
+ */
+internal fun resolvePlayerZoneContrastTheme(
+    hasMedia: Boolean,
+    backgroundMode: PlayerBackgroundMode,
+    backgroundStyle: BackgroundStyle,
+    vibrancyFloat: Float,
+    isLyricsMode: Boolean,
+    preferLightLyricsBackdrop: Boolean,
+    effectiveAccent: Color,
+    dot1: Color,
+    cardTint: Color,
+    gridNinePalette: List<Color>,
+    meanLuminance: Float,
+    brightFraction: Float,
+    topMeanLuminance: Float,
+    topBrightFraction: Float,
+    bottomMeanLuminance: Float,
+    bottomBrightFraction: Float
+): PlayerZoneContrastTheme {
+    val scalars = ContrastGuard.computeVibrancyScalars(vibrancyFloat.coerceIn(0f, 1f))
+    val lightThreshold = 0.43f
+
+    val topBrightnessScore: Float
+    val bottomBrightnessScore: Float
+
+    when {
+        !hasMedia -> {
+            topBrightnessScore = 0.10f
+            bottomBrightnessScore = 0.10f
+        }
+        backgroundMode == PlayerBackgroundMode.SOLID -> {
+            val solidLuma = if (isLyricsMode && preferLightLyricsBackdrop) {
+                zoneRelativeLuma(lerp(dot1, Color(0xFFE5E7EB), 0.38f))
+            } else {
+                zoneRelativeLuma(lerp(Color(0xFF07080B), cardTint, 0.72f))
+            }
+            topBrightnessScore = solidLuma
+            bottomBrightnessScore = solidLuma
+        }
+        backgroundMode == PlayerBackgroundMode.GRADIENT &&
+            (backgroundStyle == BackgroundStyle.PURE_BLACK || backgroundStyle == BackgroundStyle.TONAL) -> {
+            topBrightnessScore = 0.12f
+            bottomBrightnessScore = 0.12f
+        }
+        backgroundMode == PlayerBackgroundMode.BLUR ||
+            (backgroundMode == PlayerBackgroundMode.GRADIENT && backgroundStyle == BackgroundStyle.BLUR) -> {
+            val rawTop = max(topMeanLuminance, 0.58f * topMeanLuminance + 0.42f * topBrightFraction)
+            val rawBot = max(bottomMeanLuminance, 0.58f * bottomMeanLuminance + 0.42f * bottomBrightFraction)
+            val topScrim = when {
+                !isLyricsMode -> 0f
+                preferLightLyricsBackdrop -> 0.14f
+                else -> computeAdaptiveBackdropScrimAlpha(
+                    isBrightCover = meanLuminance >= 0.48f,
+                    meanLuminance = meanLuminance,
+                    brightFraction = brightFraction,
+                    peakLuminance = max(meanLuminance, bottomMeanLuminance),
+                    vibrancyFloat = vibrancyFloat,
+                    scrimFloorOverride = (0.24f * scalars.scrimMultiplier).coerceIn(0.08f, 0.42f),
+                    preferLightBackdrop = false
+                ) * 0.88f
+            }.coerceIn(0f, 0.66f)
+            val botScrim = when {
+                !isLyricsMode -> 0f
+                preferLightLyricsBackdrop -> 0.20f
+                else -> topScrim * 1.06f
+            }.coerceIn(0f, 0.68f)
+            topBrightnessScore = rawTop * (1f - topScrim)
+            bottomBrightnessScore = rawBot * (1f - botScrim)
+        }
+        backgroundMode == PlayerBackgroundMode.GRADIENT && backgroundStyle == BackgroundStyle.MESH_SILK -> {
+            val topRowAvg = if (gridNinePalette.size >= 9) {
+                gridNinePalette.take(3).map(::zoneRelativeLuma).average().toFloat()
+            } else {
+                topMeanLuminance
+            }
+            val botRowAvg = if (gridNinePalette.size >= 9) {
+                gridNinePalette.drop(6).take(3).map(::zoneRelativeLuma).average().toFloat()
+            } else {
+                bottomMeanLuminance
+            }
+            val veil = if (isLyricsMode && !preferLightLyricsBackdrop) {
+                (0.18f * scalars.scrimMultiplier).coerceIn(0.05f, 0.34f)
+            } else if (isLyricsMode && preferLightLyricsBackdrop) {
+                0.15f
+            } else {
+                0f
+            }
+            topBrightnessScore = (topRowAvg * 0.72f + topMeanLuminance * 0.28f) * (1f - veil)
+            bottomBrightnessScore = (botRowAvg * 0.72f + bottomMeanLuminance * 0.28f) * (1f - veil)
+        }
+        else -> {
+            // APPLE_MUSIC fluid shader with dark edge vignette
+            val edgeScrim = if (isLyricsMode && preferLightLyricsBackdrop) {
+                0.16f
+            } else {
+                val baseEdge = ((0.16f * scalars.scrimMultiplier).coerceIn(0.03f, 0.24f) +
+                    if (isLyricsMode) (0.18f * scalars.scrimMultiplier).coerceIn(0.05f, 0.34f) else 0f)
+                baseEdge.coerceIn(0f, 0.56f)
+            }
+            val rawTop = max(topMeanLuminance, 0.60f * topMeanLuminance + 0.40f * topBrightFraction)
+            val rawBot = max(bottomMeanLuminance, 0.60f * bottomMeanLuminance + 0.40f * bottomBrightFraction)
+            topBrightnessScore = rawTop * (1f - edgeScrim)
+            bottomBrightnessScore = rawBot * (1f - edgeScrim)
+        }
+    }
+
+    val isLightTop = topBrightnessScore >= lightThreshold
+    val isLightBottom = bottomBrightnessScore >= lightThreshold
+
+    val topAccent = if (isLightTop) darkenAccentForLightBackdrop(effectiveAccent) else effectiveAccent
+    val bottomAccent = if (isLightBottom) darkenAccentForLightBackdrop(effectiveAccent) else effectiveAccent
+
+    val playBg: Color
+    val playIcon: Color
+    val playBorder: Color
+    if (isLightBottom) {
+        if (zoneRelativeLuma(effectiveAccent) >= 0.62f) {
+            playBg = bottomAccent
+            playIcon = Color(0xFFF8FAFC)
+            playBorder = Color.Transparent
+        } else {
+            playBg = effectiveAccent
+            playIcon = if (zoneRelativeLuma(effectiveAccent) < 0.36f) Color(0xFFF8FAFC) else Color(0xFF06080C)
+            playBorder = Color(0x22000000)
+        }
+    } else {
+        playBg = effectiveAccent
+        playIcon = Color(0xFF06080C)
+        playBorder = Color.Transparent
+    }
+
+    return PlayerZoneContrastTheme(
+        isLightTop = isLightTop,
+        isLightBottom = isLightBottom,
+        topPrimary = if (isLightTop) Color(0xFF0C0E13) else TextPrimary,
+        topSecondary = if (isLightTop) Color(0xFF282D38) else TextSecondary,
+        topMuted = if (isLightTop) Color(0xFF4B5260) else TextMuted,
+        topAccent = topAccent,
+        topSurface = if (isLightTop) Color(0x1C000000) else NestedSurface,
+        topStroke = if (isLightTop) Color(0x2A000000) else SpecularStroke,
+        bottomPrimary = if (isLightBottom) Color(0xFF0C0E13) else TextPrimary,
+        bottomSecondary = if (isLightBottom) Color(0xFF262A34) else TextSecondary,
+        bottomMuted = if (isLightBottom) Color(0xFF484E5C) else TextMuted,
+        bottomAccent = bottomAccent,
+        seekTrackInactive = if (isLightBottom) Color(0x2E000000) else Color.White.copy(alpha = 0.14f),
+        pillSurface = if (isLightBottom) Color(0x18000000) else SecondaryGlass,
+        pillActiveSurface = if (isLightBottom) bottomAccent.copy(alpha = 0.16f) else effectiveAccent.copy(alpha = 0.16f),
+        pillStroke = if (isLightBottom) Color(0x29000000) else SpecularStroke,
+        pillActiveStroke = if (isLightBottom) bottomAccent.copy(alpha = 0.46f) else effectiveAccent.copy(alpha = 0.42f),
+        badgeSurface = if (isLightBottom) Color(0x1B000000) else NestedSurface,
+        badgeStroke = if (isLightBottom) Color(0x2A000000) else SpecularStroke,
+        playButtonBg = playBg,
+        playButtonIcon = playIcon,
+        playButtonBorder = playBorder
+    )
+}
+
+@Composable
+internal fun rememberAnimatedPlayerZoneContrastTheme(
+    hasMedia: Boolean,
+    backgroundMode: PlayerBackgroundMode,
+    backgroundStyle: BackgroundStyle,
+    vibrancyFloat: Float,
+    isLyricsMode: Boolean,
+    preferLightLyricsBackdrop: Boolean,
+    effectiveAccent: Color,
+    livingPalette: LivingPaletteState
+): PlayerZoneContrastTheme {
+    val target = remember(
+        hasMedia,
+        backgroundMode,
+        backgroundStyle,
+        vibrancyFloat,
+        isLyricsMode,
+        preferLightLyricsBackdrop,
+        effectiveAccent,
+        livingPalette.dot1,
+        livingPalette.cardTint,
+        livingPalette.targetGridNinePalette,
+        livingPalette.backdropMeanLuminance,
+        livingPalette.backdropBrightFraction,
+        livingPalette.backdropTopMeanLuminance,
+        livingPalette.backdropTopBrightFraction,
+        livingPalette.backdropBottomMeanLuminance,
+        livingPalette.backdropBottomBrightFraction
+    ) {
+        resolvePlayerZoneContrastTheme(
+            hasMedia = hasMedia,
+            backgroundMode = backgroundMode,
+            backgroundStyle = backgroundStyle,
+            vibrancyFloat = vibrancyFloat,
+            isLyricsMode = isLyricsMode,
+            preferLightLyricsBackdrop = preferLightLyricsBackdrop,
+            effectiveAccent = effectiveAccent,
+            dot1 = livingPalette.dot1,
+            cardTint = livingPalette.cardTint,
+            gridNinePalette = livingPalette.targetGridNinePalette,
+            meanLuminance = livingPalette.backdropMeanLuminance,
+            brightFraction = livingPalette.backdropBrightFraction,
+            topMeanLuminance = livingPalette.backdropTopMeanLuminance,
+            topBrightFraction = livingPalette.backdropTopBrightFraction,
+            bottomMeanLuminance = livingPalette.backdropBottomMeanLuminance,
+            bottomBrightFraction = livingPalette.backdropBottomBrightFraction
+        )
+    }
+
+    val spec = remember { tween<Color>(durationMillis = 420, easing = FastOutSlowInEasing) }
+    val topPrimary by animateColorAsState(target.topPrimary, spec, label = "zone_top_primary")
+    val topSecondary by animateColorAsState(target.topSecondary, spec, label = "zone_top_secondary")
+    val topMuted by animateColorAsState(target.topMuted, spec, label = "zone_top_muted")
+    val topAccent by animateColorAsState(target.topAccent, spec, label = "zone_top_accent")
+    val topSurface by animateColorAsState(target.topSurface, spec, label = "zone_top_surface")
+    val topStroke by animateColorAsState(target.topStroke, spec, label = "zone_top_stroke")
+
+    val bottomPrimary by animateColorAsState(target.bottomPrimary, spec, label = "zone_bot_primary")
+    val bottomSecondary by animateColorAsState(target.bottomSecondary, spec, label = "zone_bot_secondary")
+    val bottomMuted by animateColorAsState(target.bottomMuted, spec, label = "zone_bot_muted")
+    val bottomAccent by animateColorAsState(target.bottomAccent, spec, label = "zone_bot_accent")
+    val seekTrackInactive by animateColorAsState(target.seekTrackInactive, spec, label = "zone_seek_inactive")
+    val pillSurface by animateColorAsState(target.pillSurface, spec, label = "zone_pill_surface")
+    val pillActiveSurface by animateColorAsState(target.pillActiveSurface, spec, label = "zone_pill_active_surface")
+    val pillStroke by animateColorAsState(target.pillStroke, spec, label = "zone_pill_stroke")
+    val pillActiveStroke by animateColorAsState(target.pillActiveStroke, spec, label = "zone_pill_active_stroke")
+    val badgeSurface by animateColorAsState(target.badgeSurface, spec, label = "zone_badge_surface")
+    val badgeStroke by animateColorAsState(target.badgeStroke, spec, label = "zone_badge_stroke")
+    val playButtonBg by animateColorAsState(target.playButtonBg, spec, label = "zone_play_bg")
+    val playButtonIcon by animateColorAsState(target.playButtonIcon, spec, label = "zone_play_icon")
+    val playButtonBorder by animateColorAsState(target.playButtonBorder, spec, label = "zone_play_border")
+
+    return PlayerZoneContrastTheme(
+        isLightTop = target.isLightTop,
+        isLightBottom = target.isLightBottom,
+        topPrimary = topPrimary,
+        topSecondary = topSecondary,
+        topMuted = topMuted,
+        topAccent = topAccent,
+        topSurface = topSurface,
+        topStroke = topStroke,
+        bottomPrimary = bottomPrimary,
+        bottomSecondary = bottomSecondary,
+        bottomMuted = bottomMuted,
+        bottomAccent = bottomAccent,
+        seekTrackInactive = seekTrackInactive,
+        pillSurface = pillSurface,
+        pillActiveSurface = pillActiveSurface,
+        pillStroke = pillStroke,
+        pillActiveStroke = pillActiveStroke,
+        badgeSurface = badgeSurface,
+        badgeStroke = badgeStroke,
+        playButtonBg = playButtonBg,
+        playButtonIcon = playButtonIcon,
+        playButtonBorder = playButtonBorder
+    )
+}
+
 
