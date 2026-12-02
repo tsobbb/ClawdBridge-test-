@@ -12,6 +12,7 @@ enum class LyricsDiagnosticStatus(val label: String) {
     NOT_FOUND("Не найдено (0 совп.)"),
     RATE_LIMITED("Лимит (HTTP 429)"),
     BLOCKED("Блок (HTTP 403)"),
+    UNAVAILABLE_ANTIBOT("Недоступен / Антибот"),
     DEAD_OR_MISSING("Удалён/мёртв (HTTP 410/404)"),
     NETWORK_ERROR("Ошибка сети / Таймаут")
 }
@@ -61,7 +62,9 @@ data class LyricsProvidersDiagnosticReport(
         val syncedCount = entries.count { it.status == LyricsDiagnosticStatus.SYNCED }
         val plainCount = entries.count { it.status == LyricsDiagnosticStatus.PLAIN }
         val blockedOrLimitedCount = entries.count {
-            it.status == LyricsDiagnosticStatus.BLOCKED || it.status == LyricsDiagnosticStatus.RATE_LIMITED
+            it.status == LyricsDiagnosticStatus.BLOCKED ||
+                it.status == LyricsDiagnosticStatus.UNAVAILABLE_ANTIBOT ||
+                it.status == LyricsDiagnosticStatus.RATE_LIMITED
         }
         return buildString {
             appendLine("=== Проверка источников лирики ===")
@@ -101,6 +104,10 @@ internal class DiagnosticProbeTrace {
     @Volatile
     var hadBlockSignal: Boolean = false
     @Volatile
+    var hadAntibotSignal: Boolean = false
+    @Volatile
+    var antibotDetail: String? = null
+    @Volatile
     var hadTimeout: Boolean = false
     @Volatile
     var networkErrorLabel: String? = null
@@ -135,6 +142,8 @@ internal fun classifyLyricsDiagnosticOutcome(
     candidates: List<LyricsCandidate>,
     httpCodes: List<Int>,
     hadBlockSignal: Boolean = false,
+    hadAntibotSignal: Boolean = false,
+    antibotDetail: String? = null,
     hadTimeout: Boolean = false,
     networkErrorLabel: String? = null,
     timedOutFuture: Boolean = false
@@ -175,6 +184,22 @@ internal fun classifyLyricsDiagnosticOutcome(
             status = LyricsDiagnosticStatus.RATE_LIMITED,
             statusDetail = "Лимит (HTTP 429)",
             httpCode = 429
+        )
+    }
+
+    if (hadAntibotSignal) {
+        val code = httpCodes.lastOrNull { it == 401 || it == 403 }
+            ?: httpCodes.lastOrNull { it > 0 }
+        val trimmedDetail = antibotDetail?.trim().orEmpty()
+        val detail = when {
+            trimmedDetail.isNotEmpty() -> "${LyricsDiagnosticStatus.UNAVAILABLE_ANTIBOT.label} ($trimmedDetail)"
+            code == 401 || code == 403 -> "${LyricsDiagnosticStatus.UNAVAILABLE_ANTIBOT.label} (HTTP $code)"
+            else -> LyricsDiagnosticStatus.UNAVAILABLE_ANTIBOT.label
+        }
+        return ClassifiedDiagnosticOutcome(
+            status = LyricsDiagnosticStatus.UNAVAILABLE_ANTIBOT,
+            statusDetail = detail,
+            httpCode = code
         )
     }
 

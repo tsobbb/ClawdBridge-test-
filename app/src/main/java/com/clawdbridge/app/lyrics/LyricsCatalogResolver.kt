@@ -179,8 +179,15 @@ object LyricsCatalogResolver {
         "https://lyricsplus.prjktla.workers.dev",
         "https://lyricsplus-seven.vercel.app"
     )
-    private const val MUSIXMATCH_APP_ID = "web-desktop-app-v1.0"
+    internal const val MUSIXMATCH_BASE_URL = "https://apic.musixmatch.com/ws/1.1"
+    internal const val MUSIXMATCH_APP_ID = "android-player-v1.0"
     private const val MUSIXMATCH_TOKEN_TTL_MS = 15 * 60 * 1000L
+    private val MUSIXMATCH_DECOY_PHRASES = listOf(
+        "wob gopini den",
+        "tefe woxica fero",
+        "gogoh vudob wiya",
+        "keric sohu peduf"
+    )
     private val musixmatchTokenLock = Any()
 
     @Volatile
@@ -1014,11 +1021,19 @@ object LyricsCatalogResolver {
         if (activeCd != null && !ignoreCooldown) {
             val status = when (activeCd.reasonCode) {
                 429 -> LyricsDiagnosticStatus.RATE_LIMITED
-                403 -> LyricsDiagnosticStatus.BLOCKED
+                401, 403 -> if (spec.id == "musixmatch") {
+                    LyricsDiagnosticStatus.UNAVAILABLE_ANTIBOT
+                } else {
+                    LyricsDiagnosticStatus.BLOCKED
+                }
                 else -> LyricsDiagnosticStatus.NETWORK_ERROR
             }
             val codeLabel = if (activeCd.reasonCode > 0) "HTTP ${activeCd.reasonCode}" else "Сеть"
-            val detail = "Пауза ($codeLabel до $cooldownUntilLabel)"
+            val detail = if (status == LyricsDiagnosticStatus.UNAVAILABLE_ANTIBOT) {
+                "${LyricsDiagnosticStatus.UNAVAILABLE_ANTIBOT.label} (пауза $codeLabel до $cooldownUntilLabel)"
+            } else {
+                "Пауза ($codeLabel до $cooldownUntilLabel)"
+            }
             return LyricsProviderDiagnosticEntry(
                 providerId = spec.id,
                 providerName = spec.displayName,
@@ -1053,6 +1068,8 @@ object LyricsCatalogResolver {
             candidates = candidates,
             httpCodes = trace.snapshotHttpCodes(),
             hadBlockSignal = trace.hadBlockSignal,
+            hadAntibotSignal = trace.hadAntibotSignal,
+            antibotDetail = trace.antibotDetail,
             hadTimeout = trace.hadTimeout,
             networkErrorLabel = trace.networkErrorLabel
         )
@@ -2770,12 +2787,53 @@ object LyricsCatalogResolver {
         return collected
     }
 
-    private data class MusixmatchTokenAttempt(
+    internal data class MusixmatchTokenAttempt(
         val token: String?,
         val httpCode: Int,
         val apiStatusCode: Int,
-        val errorLabel: String?
+        val errorLabel: String?,
+        val isAntibot: Boolean = false
     )
+
+    internal fun isValidMusixmatchToken(token: String?): Boolean {
+        val trimmed = token?.trim().orEmpty()
+        if (trimmed.length < 20) return false
+        if (trimmed.equals("null", ignoreCase = true) || trimmed.equals("undefined", ignoreCase = true)) return false
+        if (trimmed.contains("UpgradeOnly", ignoreCase = true)) return false
+        val firstChar = trimmed[0]
+        if (trimmed.all { it == firstChar }) return false
+        return true
+    }
+
+    internal fun parseMusixmatchTokenResponse(rawJson: String, httpCode: Int = 200): MusixmatchTokenAttempt {
+        val json = parseCompatJsonObject(rawJson)
+            ?: return MusixmatchTokenAttempt(null, httpCode, 0, "Invalid token JSON")
+        val msg = json.optJSONObject("message")
+        val header = msg?.optJSONObject("header")
+        val apiStatus = header?.optInt("status_code", 0) ?: 0
+        val hint = header?.optString("hint")?.trim().orEmpty()
+        if (apiStatus == 401 || apiStatus == 403 || hint.contains("captcha", ignoreCase = true)) {
+            val effectiveCode = if (apiStatus == 401 || apiStatus == 403) apiStatus else 403
+            return MusixmatchTokenAttempt(
+                token = null,
+                httpCode = effectiveCode,
+                apiStatusCode = apiStatus,
+                errorLabel = "HTTP $effectiveCode",
+                isAntibot = true
+            )
+        }
+        val token = msg?.optJSONObject("body")?.optString("user_token")?.trim().orEmpty()
+        if (!isValidMusixmatchToken(token)) {
+            return MusixmatchTokenAttempt(
+                token = null,
+                httpCode = httpCode,
+                apiStatusCode = apiStatus,
+                errorLabel = "Нулевой/невалидный токен (антибот)",
+                isAntibot = true
+            )
+        }
+        return MusixmatchTokenAttempt(token, httpCode, apiStatus, null, isAntibot = false)
+    }
 
     private fun acquireMusixmatchToken(
         forceRefresh: Boolean,
@@ -2787,16 +2845,16 @@ object LyricsCatalogResolver {
         val now = System.currentTimeMillis()
         if (!forceRefresh) {
             val cached = cachedMusixmatchToken
-            if (!cached.isNullOrBlank() && now < cachedMusixmatchTokenExpiresAtMs) {
-                return MusixmatchTokenAttempt(cached, 200, 200, null)
+            if (isValidMusixmatchToken(cached) && now < cachedMusixmatchTokenExpiresAtMs) {
+                return MusixmatchTokenAttempt(cached!!.trim(), 200, 200, null)
             }
         }
         synchronized(musixmatchTokenLock) {
             val nowLocked = System.currentTimeMillis()
             if (!forceRefresh) {
                 val cached = cachedMusixmatchToken
-                if (!cached.isNullOrBlank() && nowLocked < cachedMusixmatchTokenExpiresAtMs) {
-                    return MusixmatchTokenAttempt(cached, 200, 200, null)
+                if (isValidMusixmatchToken(cached) && nowLocked < cachedMusixmatchTokenExpiresAtMs) {
+                    return MusixmatchTokenAttempt(cached!!.trim(), 200, 200, null)
                 }
             } else {
                 cachedMusixmatchToken = null
@@ -2805,7 +2863,7 @@ object LyricsCatalogResolver {
             }
 
             val tokenRes = BridgeHttpClient.getTextDetailed(
-                url = "https://apic-desktop.musixmatch.com/ws/1.1/token.get?app_id=$MUSIXMATCH_APP_ID&t=$nowLocked",
+                url = "$MUSIXMATCH_BASE_URL/token.get?app_id=$MUSIXMATCH_APP_ID&t=$nowLocked",
                 useCatalogClient = true,
                 headers = headers,
                 maxRetries = 0,
@@ -2814,30 +2872,44 @@ object LyricsCatalogResolver {
             )
             probeTrace?.recordResult(tokenRes.httpCode, tokenRes.errorLabel)
             if (tokenRes.httpCode == 401 || tokenRes.httpCode == 403 || tokenRes.httpCode == 429) {
-                if (tokenRes.httpCode == 401 || tokenRes.httpCode == 403) {
+                val isAuth = tokenRes.httpCode == 401 || tokenRes.httpCode == 403
+                if (isAuth) {
                     probeTrace?.hadBlockSignal = true
+                    probeTrace?.hadAntibotSignal = true
+                    probeTrace?.antibotDetail = "HTTP ${tokenRes.httpCode}"
                 }
-                return MusixmatchTokenAttempt(null, tokenRes.httpCode, tokenRes.httpCode, tokenRes.errorLabel ?: "HTTP ${tokenRes.httpCode}")
+                return MusixmatchTokenAttempt(
+                    token = null,
+                    httpCode = tokenRes.httpCode,
+                    apiStatusCode = tokenRes.httpCode,
+                    errorLabel = tokenRes.errorLabel ?: "HTTP ${tokenRes.httpCode}",
+                    isAntibot = isAuth
+                )
             }
             if (tokenRes.isCooldown || tokenRes.errorLabel != null) {
                 return MusixmatchTokenAttempt(null, tokenRes.httpCode, 0, tokenRes.errorLabel)
             }
             val body = tokenRes.body ?: return MusixmatchTokenAttempt(null, tokenRes.httpCode, 0, "Empty token response")
-            val json = parseCompatJsonObject(body)
-                ?: return MusixmatchTokenAttempt(null, tokenRes.httpCode, 0, "Invalid token JSON")
-            val msg = json.optJSONObject("message")
-            val apiStatus = msg?.optJSONObject("header")?.optInt("status_code", 0) ?: 0
-            if (apiStatus == 401 || apiStatus == 403) {
-                probeTrace?.hadBlockSignal = true
-                return MusixmatchTokenAttempt(null, 403, apiStatus, "HTTP 403")
+            val parsed = parseMusixmatchTokenResponse(body, tokenRes.httpCode)
+            if (parsed.token == null) {
+                if (parsed.isAntibot) {
+                    cachedMusixmatchToken = null
+                    cachedMusixmatchTokenExpiresAtMs = 0L
+                    probeTrace?.hadAntibotSignal = true
+                    probeTrace?.antibotDetail = if (parsed.httpCode == 401 || parsed.httpCode == 403) {
+                        "HTTP ${parsed.httpCode}"
+                    } else {
+                        "нулевой токен"
+                    }
+                    if (parsed.httpCode == 401 || parsed.httpCode == 403) {
+                        probeTrace?.hadBlockSignal = true
+                    }
+                }
+                return parsed
             }
-            val token = msg?.optJSONObject("body")?.optString("user_token")?.trim().orEmpty()
-            if (token.length < 10 || token.contains("UpgradeOnly", ignoreCase = true)) {
-                return MusixmatchTokenAttempt(null, tokenRes.httpCode, apiStatus, "Token unavailable (API $apiStatus)")
-            }
-            cachedMusixmatchToken = token
+            cachedMusixmatchToken = parsed.token
             cachedMusixmatchTokenExpiresAtMs = System.currentTimeMillis() + MUSIXMATCH_TOKEN_TTL_MS
-            return MusixmatchTokenAttempt(token, tokenRes.httpCode, apiStatus, null)
+            return parsed
         }
     }
 
@@ -2856,16 +2928,30 @@ object LyricsCatalogResolver {
         }
         // Do NOT pass an explicit Cookie header here so catalogCookieJar preserves AWSELB/session cookies across token.get -> macro.subtitles.get
         val headers = mapOf(
-            "User-Agent" to BridgeHttpClient.DESKTOP_CHROME_USER_AGENT,
+            "User-Agent" to BridgeHttpClient.BROWSER_USER_AGENT,
             "Accept" to "application/json, text/plain, */*",
-            "Accept-Language" to "en-US,en;q=0.9",
-            "Origin" to "https://www.musixmatch.com",
-            "Referer" to "https://www.musixmatch.com/"
+            "Accept-Language" to "en-US,en;q=0.9"
         )
         val collected = mutableListOf<LyricsCandidate>()
         var lastNote = "200 (0 совп.)"
         val diagCap = probeTrace != null
         var didRefreshToken = false
+
+        fun recordAntibotStop(reasonCode: Int, detail: String) {
+            probeTrace?.hadAntibotSignal = true
+            probeTrace?.antibotDetail = detail
+            if (reasonCode == 401 || reasonCode == 403) {
+                probeTrace?.hadBlockSignal = true
+            }
+            if (!ignoreCooldown) {
+                HostCooldownGuard.triggerCustomCooldown(
+                    category = NetworkCategory.MUSIXMATCH,
+                    reasonCode = reasonCode,
+                    durationMs = HostCooldownGuard.DEFAULT_COOLDOWN_MS
+                )
+            }
+            lastNote = "Недоступен / Антибот ($detail)"
+        }
 
         try {
             var tokenAttempt = acquireMusixmatchToken(
@@ -2889,17 +2975,30 @@ object LyricsCatalogResolver {
             }
             var activeToken = tokenAttempt.token
             if (activeToken.isNullOrBlank()) {
-                val blockCode = when {
-                    tokenAttempt.httpCode == 401 || tokenAttempt.httpCode == 403 ||
-                        tokenAttempt.apiStatusCode == 401 || tokenAttempt.apiStatusCode == 403 -> 403
-                    tokenAttempt.httpCode == 429 -> 429
-                    else -> 0
-                }
-                if (blockCode == 403) {
-                    probeTrace?.hadBlockSignal = true
-                    statuses["Musixmatch"] = "HTTP 403 (блок WAF/CAPTCHA)"
-                } else {
-                    statuses["Musixmatch"] = tokenAttempt.errorLabel ?: "HTTP ${tokenAttempt.httpCode}"
+                when {
+                    tokenAttempt.isAntibot || tokenAttempt.httpCode == 401 || tokenAttempt.httpCode == 403 ||
+                        tokenAttempt.apiStatusCode == 401 || tokenAttempt.apiStatusCode == 403 -> {
+                        val code = when {
+                            tokenAttempt.httpCode == 401 || tokenAttempt.apiStatusCode == 401 -> 401
+                            tokenAttempt.httpCode == 403 || tokenAttempt.apiStatusCode == 403 -> 403
+                            else -> 403
+                        }
+                        val detail = if (tokenAttempt.httpCode == 401 || tokenAttempt.httpCode == 403 ||
+                            tokenAttempt.apiStatusCode == 401 || tokenAttempt.apiStatusCode == 403
+                        ) {
+                            "HTTP $code"
+                        } else {
+                            "нулевой токен"
+                        }
+                        recordAntibotStop(code, detail)
+                        statuses["Musixmatch"] = lastNote
+                    }
+                    tokenAttempt.httpCode == 429 -> {
+                        statuses["Musixmatch"] = tokenAttempt.errorLabel ?: "HTTP 429"
+                    }
+                    else -> {
+                        statuses["Musixmatch"] = tokenAttempt.errorLabel ?: "HTTP ${tokenAttempt.httpCode}"
+                    }
                 }
                 return emptyList()
             }
@@ -2908,7 +3007,7 @@ object LyricsCatalogResolver {
                 var retriedAuthForHyp = false
                 while (true) {
                     val durQuery = if (includeDuration && trackDurationSec > 0) "&q_duration=$trackDurationSec" else ""
-                    val url = "https://apic-desktop.musixmatch.com/ws/1.1/macro.subtitles.get" +
+                    val url = "$MUSIXMATCH_BASE_URL/macro.subtitles.get" +
                         "?format=json&namespace=lyrics_richsynched&subtitle_format=lrc" +
                         "&app_id=$MUSIXMATCH_APP_ID&f_subtitle_length_max_deviation=20" +
                         "&q_track=${urlEncode(hyp.title)}&q_artist=${urlEncode(hyp.artist)}" +
@@ -2943,19 +3042,20 @@ object LyricsCatalogResolver {
                             activeToken = refreshed.token
                             continue
                         } else {
-                            probeTrace?.hadBlockSignal = true
-                            statuses["Musixmatch"] = "HTTP 403 (блок WAF/CAPTCHA)"
+                            val code = if (res.httpCode == 401 || apiStatus == 401 || refreshed.httpCode == 401) 401 else 403
+                            val detail = if (refreshed.isAntibot && refreshed.httpCode !in listOf(401, 403)) "нулевой токен" else "HTTP $code"
+                            recordAntibotStop(code, detail)
                             return false
                         }
                     }
 
                     if (isAuthOrWaf) {
-                        probeTrace?.hadBlockSignal = true
-                        statuses["Musixmatch"] = "HTTP 403 (блок WAF/CAPTCHA)"
+                        val code = if (res.httpCode == 401 || apiStatus == 401) 401 else 403
+                        recordAntibotStop(code, "HTTP $code")
                         return false
                     }
                     if (res.isCooldown || res.httpCode == 429) {
-                        statuses["Musixmatch"] = res.errorLabel ?: "HTTP ${res.httpCode}"
+                        lastNote = res.errorLabel ?: "HTTP ${res.httpCode}"
                         return false
                     }
                     if (res.errorLabel != null) {
@@ -2963,9 +3063,21 @@ object LyricsCatalogResolver {
                         return true
                     }
                     if (rawMxmBody != null && bodyJson != null) {
-                        val candidate = parseMusixmatchMacroResponse(rawMxmBody, plan, trackDurationSec, hyp)
-                        if (candidate != null) {
-                            collected.add(candidate)
+                        val parsed = parseMusixmatchMacroDetailed(rawMxmBody, plan, trackDurationSec)
+                        if (parsed.candidate != null) {
+                            collected.add(parsed.candidate)
+                        } else if (parsed.rejection != null) {
+                            when (parsed.rejection) {
+                                MusixmatchMacroRejection.AUTH_OR_CAPTCHA -> {
+                                    recordAntibotStop(403, parsed.detail ?: "HTTP 403")
+                                    return false
+                                }
+                                MusixmatchMacroRejection.DECOY_LYRICS,
+                                MusixmatchMacroRejection.DECOY_TRACK_MISMATCH -> {
+                                    recordAntibotStop(403, parsed.detail ?: "приманка")
+                                    return false
+                                }
+                            }
                         }
                     }
                     return true
@@ -3992,26 +4104,167 @@ object LyricsCatalogResolver {
         }
     }
 
+    internal enum class MusixmatchMacroRejection {
+        AUTH_OR_CAPTCHA,
+        DECOY_LYRICS,
+        DECOY_TRACK_MISMATCH
+    }
+
+    internal data class MusixmatchMacroParseResult(
+        val candidate: LyricsCandidate?,
+        val rejection: MusixmatchMacroRejection? = null,
+        val detail: String? = null
+    )
+
+    internal fun stripTimecodesForDecoyCheck(rawText: String): String {
+        return rawText
+            .replace(Regex("""\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\]"""), " ")
+            .replace(Regex("""<\d{1,3}:\d{2}(?:[.:]\d{1,3})?>"""), " ")
+            .replace(Regex("""\[(?:ar|ti|al|by|length|offset|re|ve|id)\s*:[^\]]*\]""", RegexOption.IGNORE_CASE), " ")
+    }
+
+    internal fun containsMusixmatchDecoyLyrics(rawOrTimedText: String): Boolean {
+        if (rawOrTimedText.isBlank()) return false
+        val stripped = stripTimecodesForDecoyCheck(rawOrTimedText)
+        val normalized = stripped
+            .lowercase(Locale.US)
+            .replace(Regex("""[^\p{L}\p{N}]+"""), " ")
+            .trim()
+        if (normalized.isEmpty()) return false
+        return MUSIXMATCH_DECOY_PHRASES.any { phrase -> normalized.contains(phrase) }
+    }
+
     internal fun parseMusixmatchMacroResponse(
         rawJson: String,
         plan: LyricsQueryPlan,
         trackDurationSec: Int,
-        fallbackHyp: LyricsHypothesis
+        @Suppress("UNUSED_PARAMETER") fallbackHyp: LyricsHypothesis
     ): LyricsCandidate? {
-        val root = parseCompatJsonObject(rawJson) ?: return null
+        return parseMusixmatchMacroDetailed(rawJson, plan, trackDurationSec).candidate
+    }
+
+    internal fun parseMusixmatchMacroDetailed(
+        rawJson: String,
+        plan: LyricsQueryPlan,
+        trackDurationSec: Int
+    ): MusixmatchMacroParseResult {
+        val root = parseCompatJsonObject(rawJson) ?: return MusixmatchMacroParseResult(null)
+        val outerHeader = root.optJSONObject("message")?.optJSONObject("header")
+        val outerStatus = outerHeader?.optInt("status_code", 0) ?: 0
+        val outerHint = outerHeader?.optString("hint")?.trim().orEmpty()
+        if (outerStatus == 401 || outerStatus == 403 || outerHint.contains("captcha", ignoreCase = true)) {
+            val code = if (outerStatus == 401 || outerStatus == 403) outerStatus else 403
+            return MusixmatchMacroParseResult(null, MusixmatchMacroRejection.AUTH_OR_CAPTCHA, "HTTP $code")
+        }
+
         val macroCalls = root.optJSONObject("message")
             ?.optJSONObject("body")
-            ?.optJSONObject("macro_calls") ?: return null
+            ?.optJSONObject("macro_calls") ?: return MusixmatchMacroParseResult(null)
 
-        val trackObj = macroCalls.optJSONObject("track.matcher.get")
+        fun hasAuthOrCaptchaHeader(callObj: CompatJsonObj?): Int? {
+            val hdr = callObj?.optJSONObject("message")?.optJSONObject("header") ?: return null
+            val sc = hdr.optInt("status_code", 0)
+            val h = hdr.optString("hint").trim()
+            return when {
+                sc == 401 || sc == 403 -> sc
+                h.contains("captcha", ignoreCase = true) -> 403
+                else -> null
+            }
+        }
+
+        val matcherCall = macroCalls.optJSONObject("track.matcher.get")
+        val richsyncCall = macroCalls.optJSONObject("track.richsync.get")
+        val subtitlesCall = macroCalls.optJSONObject("track.subtitles.get")
+        val lyricsCall = macroCalls.optJSONObject("track.lyrics.get")
+
+        val innerAuthCode = hasAuthOrCaptchaHeader(matcherCall)
+            ?: hasAuthOrCaptchaHeader(richsyncCall)
+            ?: hasAuthOrCaptchaHeader(subtitlesCall)
+            ?: hasAuthOrCaptchaHeader(lyricsCall)
+
+        // Extract all lyric payloads up front and hard-reject any known Musixmatch decoy text
+        val richsyncBody = richsyncCall
+            ?.optJSONObject("message")
+            ?.optJSONObject("body")
+            ?.optJSONObject("richsync")
+            ?.optString("richsync_body")
+            .orEmpty()
+        val richLines = if (richsyncBody.isNotBlank()) {
+            stripCreditMetaLinesIfBodyExists(parseMusixmatchRichsync(richsyncBody))
+        } else {
+            emptyList()
+        }
+        val richCombinedText = if (richLines.isNotEmpty()) {
+            richLines.joinToString("\n") { it.text }
+        } else {
+            richsyncBody
+        }
+        if (containsMusixmatchDecoyLyrics(richCombinedText)) {
+            return MusixmatchMacroParseResult(null, MusixmatchMacroRejection.DECOY_LYRICS, "приманка")
+        }
+
+        val subtitleList = subtitlesCall
+            ?.optJSONObject("message")
+            ?.optJSONObject("body")
+            ?.optJSONArray("subtitle_list")
+        val subtitleBodies = mutableListOf<String>()
+        if (subtitleList != null) {
+            for (i in 0 until subtitleList.length()) {
+                val subBody = subtitleList.optJSONObject(i)
+                    ?.optJSONObject("subtitle")
+                    ?.optString("subtitle_body")
+                    .orEmpty()
+                if (subBody.isNotBlank()) {
+                    if (containsMusixmatchDecoyLyrics(subBody)) {
+                        return MusixmatchMacroParseResult(null, MusixmatchMacroRejection.DECOY_LYRICS, "приманка")
+                    }
+                    subtitleBodies.add(subBody)
+                }
+            }
+        }
+
+        val lyricsBody = lyricsCall
+            ?.optJSONObject("message")
+            ?.optJSONObject("body")
+            ?.optJSONObject("lyrics")
+            ?.optString("lyrics_body")
+            .orEmpty()
+        val cleanedPlain = lyricsBody
+            .replace(Regex("""(?is)\*+\s*This Lyrics is NOT for Commercial use.*$"""), "")
+            .replace("\r\n", "\n")
+            .trim()
+        if (containsMusixmatchDecoyLyrics(cleanedPlain) || containsMusixmatchDecoyLyrics(lyricsBody)) {
+            return MusixmatchMacroParseResult(null, MusixmatchMacroRejection.DECOY_LYRICS, "приманка")
+        }
+
+        // Always read REAL track_name & artist_name from JSON response — NEVER substitute requested/fallback query
+        val trackObj = matcherCall
             ?.optJSONObject("message")
             ?.optJSONObject("body")
             ?.optJSONObject("track")
 
-        val candArtist = trackObj?.optString("artist_name")?.trim().orEmpty().ifBlank { fallbackHyp.artist }
-        val candTitle = trackObj?.optString("track_name")?.trim().orEmpty().ifBlank { fallbackHyp.title }
+        val candArtist = trackObj?.optString("artist_name")?.trim().orEmpty()
+        val candTitle = trackObj?.optString("track_name")?.trim().orEmpty()
         val candDuration = trackObj?.optInt("track_length", 0)?.coerceAtLeast(0) ?: 0
         val trackId = trackObj?.optLong("track_id", 0L)?.takeIf { it > 0L } ?: (candArtist + candTitle).hashCode().toLong()
+
+        val hasAnyLyricsPayload = richsyncBody.isNotBlank() || subtitleBodies.isNotEmpty() || cleanedPlain.isNotBlank()
+
+        if (candArtist.isBlank() || candTitle.isBlank()) {
+            return when {
+                hasAnyLyricsPayload -> MusixmatchMacroParseResult(
+                    candidate = null,
+                    rejection = MusixmatchMacroRejection.DECOY_TRACK_MISMATCH,
+                    detail = "приманка (пустой трек)"
+                )
+                innerAuthCode != null -> MusixmatchMacroParseResult(
+                    candidate = null,
+                    rejection = MusixmatchMacroRejection.AUTH_OR_CAPTCHA,
+                    detail = "HTTP $innerAuthCode"
+                )
+                else -> MusixmatchMacroParseResult(null)
+            }
+        }
 
         val eval = evaluateCandidateWithSplitFallback(
             plan = plan,
@@ -4020,20 +4273,34 @@ object LyricsCatalogResolver {
             candidateTitle = candTitle,
             candidateDurationSec = candDuration,
             requireStrictNoDurationThresholds = candDuration == 0,
-            maxDurationDiffSec = 20
-        ) ?: return null
+            maxDurationDiffSec = 20,
+            allowUnknownArtistCombinedTitle = false
+        )
+        if (eval == null) {
+            val queryMentionsNokia = plan.cleanArtist.contains("nokia", ignoreCase = true) ||
+                plan.cleanTitle.contains("nokia", ignoreCase = true)
+            val isNokiaDecoy = !queryMentionsNokia &&
+                (candArtist.contains("nokia", ignoreCase = true) || candTitle.equals("nokia", ignoreCase = true))
+            val isUnrelatedWithLyrics = hasAnyLyricsPayload &&
+                plan.hypotheses.none { hyp ->
+                    computeFieldSimilarity(hyp.title, candTitle) >= 0.45f ||
+                        (hyp.artist.isNotBlank() && computeFieldSimilarity(hyp.artist, candArtist) >= 0.45f)
+                }
+            return if (isNokiaDecoy || isUnrelatedWithLyrics) {
+                MusixmatchMacroParseResult(
+                    candidate = null,
+                    rejection = MusixmatchMacroRejection.DECOY_TRACK_MISMATCH,
+                    detail = "приманка ($candArtist — $candTitle)"
+                )
+            } else {
+                MusixmatchMacroParseResult(null)
+            }
+        }
 
         // 1. Word-synced richsync
-        val richsyncBody = macroCalls.optJSONObject("track.richsync.get")
-            ?.optJSONObject("message")
-            ?.optJSONObject("body")
-            ?.optJSONObject("richsync")
-            ?.optString("richsync_body")
-            .orEmpty()
-        if (richsyncBody.isNotBlank()) {
-            val richLines = stripCreditMetaLinesIfBodyExists(parseMusixmatchRichsync(richsyncBody))
-            if (richLines.size >= MIN_SYNCED_LINES) {
-                return LyricsCandidate(
+        if (richLines.size >= MIN_SYNCED_LINES) {
+            return MusixmatchMacroParseResult(
+                candidate = LyricsCandidate(
                     id = "musixmatch_${trackId}_w",
                     source = "musixmatch",
                     artist = candArtist,
@@ -4047,24 +4314,15 @@ object LyricsCatalogResolver {
                     titleSimilarity = eval.titleSim,
                     artistSimilarity = eval.artistSim
                 )
-            }
+            )
         }
 
         // 2. Line-synced LRC subtitles
-        val subtitleList = macroCalls.optJSONObject("track.subtitles.get")
-            ?.optJSONObject("message")
-            ?.optJSONObject("body")
-            ?.optJSONArray("subtitle_list")
-        if (subtitleList != null) {
-            for (i in 0 until subtitleList.length()) {
-                val subBody = subtitleList.optJSONObject(i)
-                    ?.optJSONObject("subtitle")
-                    ?.optString("subtitle_body")
-                    .orEmpty()
-                if (subBody.isBlank()) continue
-                val subLines = stripCreditMetaLinesIfBodyExists(parseLrcLines(subBody))
-                if (subLines.size >= MIN_SYNCED_LINES) {
-                    return LyricsCandidate(
+        for (subBody in subtitleBodies) {
+            val subLines = stripCreditMetaLinesIfBodyExists(parseLrcLines(subBody))
+            if (subLines.size >= MIN_SYNCED_LINES) {
+                return MusixmatchMacroParseResult(
+                    candidate = LyricsCandidate(
                         id = "musixmatch_${trackId}_s",
                         source = "musixmatch",
                         artist = candArtist,
@@ -4078,38 +4336,38 @@ object LyricsCatalogResolver {
                         titleSimilarity = eval.titleSim,
                         artistSimilarity = eval.artistSim
                     )
-                }
+                )
             }
         }
 
         // 3. Plain lyrics fallback
-        val lyricsBody = macroCalls.optJSONObject("track.lyrics.get")
-            ?.optJSONObject("message")
-            ?.optJSONObject("body")
-            ?.optJSONObject("lyrics")
-            ?.optString("lyrics_body")
-            .orEmpty()
-        val cleanedPlain = lyricsBody
-            .replace(Regex("""(?is)\*+\s*This Lyrics is NOT for Commercial use.*$"""), "")
-            .replace("\r\n", "\n")
-            .trim()
         if (cleanedPlain.length >= 24) {
-            return LyricsCandidate(
-                id = "musixmatch_${trackId}_p",
-                source = "musixmatch",
-                artist = candArtist,
-                title = candTitle,
-                durationSec = candDuration,
-                synced = false,
-                syncedLyrics = "",
-                plainLyrics = cleanedPlain,
-                lines = emptyList(),
-                score = eval.score - 1f,
-                titleSimilarity = eval.titleSim,
-                artistSimilarity = eval.artistSim
+            return MusixmatchMacroParseResult(
+                candidate = LyricsCandidate(
+                    id = "musixmatch_${trackId}_p",
+                    source = "musixmatch",
+                    artist = candArtist,
+                    title = candTitle,
+                    durationSec = candDuration,
+                    synced = false,
+                    syncedLyrics = "",
+                    plainLyrics = cleanedPlain,
+                    lines = emptyList(),
+                    score = eval.score - 1f,
+                    titleSimilarity = eval.titleSim,
+                    artistSimilarity = eval.artistSim
+                )
             )
         }
-        return null
+
+        if (innerAuthCode != null) {
+            return MusixmatchMacroParseResult(
+                candidate = null,
+                rejection = MusixmatchMacroRejection.AUTH_OR_CAPTCHA,
+                detail = "HTTP $innerAuthCode"
+            )
+        }
+        return MusixmatchMacroParseResult(null)
     }
 
     internal fun parseMusixmatchRichsync(richsyncBody: String): List<LyricsLine> {

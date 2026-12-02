@@ -325,6 +325,27 @@ class PerTrackOverrideAndDiagnosticsTest {
         val blocked = classifyLyricsDiagnosticOutcome(emptyList(), listOf(200), hadBlockSignal = true)
         assertEquals(LyricsDiagnosticStatus.BLOCKED, blocked.status)
 
+        val antibot401 = classifyLyricsDiagnosticOutcome(
+            candidates = emptyList(),
+            httpCodes = listOf(401),
+            hadBlockSignal = true,
+            hadAntibotSignal = true,
+            antibotDetail = "HTTP 401"
+        )
+        assertEquals(LyricsDiagnosticStatus.UNAVAILABLE_ANTIBOT, antibot401.status)
+        assertEquals("Недоступен / Антибот (HTTP 401)", antibot401.statusDetail)
+        assertEquals(401, antibot401.httpCode)
+
+        val antibotDecoy = classifyLyricsDiagnosticOutcome(
+            candidates = emptyList(),
+            httpCodes = listOf(200),
+            hadAntibotSignal = true,
+            antibotDetail = "нулевой токен"
+        )
+        assertEquals(LyricsDiagnosticStatus.UNAVAILABLE_ANTIBOT, antibotDecoy.status)
+        assertEquals("Недоступен / Антибот (нулевой токен)", antibotDecoy.statusDetail)
+        assertEquals(200, antibotDecoy.httpCode)
+
         val dead = classifyLyricsDiagnosticOutcome(emptyList(), listOf(410))
         assertEquals(LyricsDiagnosticStatus.DEAD_OR_MISSING, dead.status)
         assertEquals(410, dead.httpCode)
@@ -358,12 +379,23 @@ class PerTrackOverrideAndDiagnosticsTest {
                     httpCode = 403,
                     latencyMs = 410L,
                     wasInCooldown = false
+                ),
+                LyricsProviderDiagnosticEntry(
+                    providerId = "musixmatch",
+                    providerName = "Musixmatch",
+                    status = LyricsDiagnosticStatus.UNAVAILABLE_ANTIBOT,
+                    statusDetail = "Недоступен / Антибот (нулевой токен)",
+                    httpCode = 200,
+                    latencyMs = 180L,
+                    wasInCooldown = false
                 )
             )
         )
         val summary = report.formatSummaryText()
         assertTrue(summary.contains("LRCLIB: Синхр. текст (42 стр.) | HTTP 200 | 215 мс [был в паузе до 12:34:56]"))
         assertTrue(summary.contains("AZLyrics: Блок (HTTP 403) | HTTP 403 | 410 мс"))
+        assertTrue(summary.contains("Musixmatch: Недоступен / Антибот (нулевой токен) | HTTP 200 | 180 мс"))
+        assertTrue(summary.contains("блок/лимит 2"))
         val compact = report.formatCompactReportSection()
         assertTrue(compact.contains("ignoreCooldown=true"))
         assertNotEquals(0, compact.length)

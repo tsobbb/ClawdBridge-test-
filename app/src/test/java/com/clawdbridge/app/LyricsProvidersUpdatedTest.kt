@@ -502,5 +502,198 @@ class LyricsProvidersUpdatedTest {
         assertNotNull("Fallback 20s tolerance + split title must accept embedded 'Artist - Title'", fallbackEval)
         assertTrue(fallbackEval!!.accepted)
     }
+
+    @Test
+    fun `Musixmatch uses apic mobile endpoint and rejects empty, short, and uniform zero tokens`() {
+        assertEquals("https://apic.musixmatch.com/ws/1.1", LyricsCatalogResolver.MUSIXMATCH_BASE_URL)
+        assertEquals("android-player-v1.0", LyricsCatalogResolver.MUSIXMATCH_APP_ID)
+
+        assertFalse(LyricsCatalogResolver.isValidMusixmatchToken(null))
+        assertFalse(LyricsCatalogResolver.isValidMusixmatchToken(""))
+        assertFalse(LyricsCatalogResolver.isValidMusixmatchToken("   "))
+        assertFalse(LyricsCatalogResolver.isValidMusixmatchToken("null"))
+        assertFalse(LyricsCatalogResolver.isValidMusixmatchToken("short_19_chars_1234"))
+        assertFalse(LyricsCatalogResolver.isValidMusixmatchToken("00000000000000000000"))
+        assertFalse(LyricsCatalogResolver.isValidMusixmatchToken("0".repeat(36)))
+        assertFalse(LyricsCatalogResolver.isValidMusixmatchToken("aaaaaaaaaaaaaaaaaaaaaaaaa"))
+        assertFalse(LyricsCatalogResolver.isValidMusixmatchToken("UpgradeOnly_0123456789abcdef"))
+        assertTrue(LyricsCatalogResolver.isValidMusixmatchToken("26091a2b3c4d5e6f708192a3b4c5d6e7"))
+
+        val zeroTokenJson = """
+            {
+              "message": {
+                "header": { "status_code": 200 },
+                "body": { "user_token": "00000000000000000000000000000000" }
+              }
+            }
+        """.trimIndent()
+        val zeroAttempt = LyricsCatalogResolver.parseMusixmatchTokenResponse(zeroTokenJson, httpCode = 200)
+        assertNull(zeroAttempt.token)
+        assertTrue(zeroAttempt.isAntibot)
+
+        val forbiddenTokenJson = """
+            {
+              "message": {
+                "header": { "status_code": 401, "hint": "captcha" },
+                "body": {}
+              }
+            }
+        """.trimIndent()
+        val forbiddenAttempt = LyricsCatalogResolver.parseMusixmatchTokenResponse(forbiddenTokenJson, httpCode = 200)
+        assertNull(forbiddenAttempt.token)
+        assertTrue(forbiddenAttempt.isAntibot)
+        assertEquals(401, forbiddenAttempt.httpCode)
+    }
+
+    @Test
+    fun `Musixmatch rejects NOKIA and mismatched decoy tracks without substituting queried track`() {
+        val plan = LyricsCatalogResolver.buildQueryPlan("The Weeknd", "Blinding Lights")
+
+        val nokiaDecoyJson = """
+            {
+              "message": {
+                "header": { "status_code": 200 },
+                "body": {
+                  "macro_calls": {
+                    "track.matcher.get": {
+                      "message": {
+                        "header": { "status_code": 200 },
+                        "body": {
+                          "track": {
+                            "track_id": 999999,
+                            "artist_name": "Drake",
+                            "track_name": "NOKIA",
+                            "track_length": 200
+                          }
+                        }
+                      }
+                    },
+                    "track.subtitles.get": {
+                      "message": {
+                        "header": { "status_code": 200 },
+                        "body": {
+                          "subtitle_list": [
+                            {
+                              "subtitle": {
+                                "subtitle_body": "[00:10.00]Who's calling that phone\n[00:14.00]Baby girl let me know\n[00:18.00]Pick it up right now"
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+        """.trimIndent()
+        val nokiaResult = LyricsCatalogResolver.parseMusixmatchMacroDetailed(nokiaDecoyJson, plan, trackDurationSec = 200)
+        assertNull(nokiaResult.candidate)
+        assertEquals(LyricsCatalogResolver.MusixmatchMacroRejection.DECOY_TRACK_MISMATCH, nokiaResult.rejection)
+        assertNull(
+            LyricsCatalogResolver.parseMusixmatchMacroResponse(
+                nokiaDecoyJson,
+                plan,
+                trackDurationSec = 200,
+                fallbackHyp = plan.hypotheses.first()
+            )
+        )
+
+        val missingMetadataJson = """
+            {
+              "message": {
+                "header": { "status_code": 200 },
+                "body": {
+                  "macro_calls": {
+                    "track.matcher.get": {
+                      "message": { "header": { "status_code": 200 }, "body": {} }
+                    },
+                    "track.lyrics.get": {
+                      "message": {
+                        "header": { "status_code": 200 },
+                        "body": {
+                          "lyrics": {
+                            "lyrics_body": "Some lyrics that must never match without real track_name and artist_name"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+        """.trimIndent()
+        val missingMetaResult = LyricsCatalogResolver.parseMusixmatchMacroDetailed(missingMetadataJson, plan, trackDurationSec = 200)
+        assertNull(missingMetaResult.candidate)
+        assertEquals(LyricsCatalogResolver.MusixmatchMacroRejection.DECOY_TRACK_MISMATCH, missingMetaResult.rejection)
+    }
+
+    @Test
+    fun `Musixmatch hard-rejects wob gopini den and all decoy gibberish phrases after stripping timecodes`() {
+        assertTrue(LyricsCatalogResolver.containsMusixmatchDecoyLyrics("[00:12.34]Wob gopini den\n[00:15.00]Another line"))
+        assertTrue(LyricsCatalogResolver.containsMusixmatchDecoyLyrics("[00:01.00]<00:01.10>tefe <00:01.40>woxica <00:01.80>fero"))
+        assertTrue(LyricsCatalogResolver.containsMusixmatchDecoyLyrics("Gogoh, vudob wiya!"))
+        assertTrue(LyricsCatalogResolver.containsMusixmatchDecoyLyrics("[01:02.03]keric sohu peduf"))
+        assertFalse(LyricsCatalogResolver.containsMusixmatchDecoyLyrics("[00:13.20]I've been tryna call\n[00:17.10]I've been on my own for long enough"))
+
+        val plan = LyricsCatalogResolver.buildQueryPlan("The Weeknd", "Blinding Lights")
+        val decoyRichsyncJson = """
+            {
+              "message": {
+                "header": { "status_code": 200 },
+                "body": {
+                  "macro_calls": {
+                    "track.matcher.get": {
+                      "message": {
+                        "body": {
+                          "track": {
+                            "track_id": 1001,
+                            "artist_name": "The Weeknd",
+                            "track_name": "Blinding Lights",
+                            "track_length": 200
+                          }
+                        }
+                      }
+                    },
+                    "track.richsync.get": {
+                      "message": {
+                        "body": {
+                          "richsync": {
+                            "richsync_body": "[{\"ts\":10.0,\"te\":13.0,\"l\":[{\"c\":\"wob \",\"o\":0.0},{\"c\":\"gopini \",\"o\":0.5},{\"c\":\"den\",\"o\":1.0}]},{\"ts\":14.0,\"te\":17.0,\"l\":[{\"c\":\"tefe \",\"o\":0.0},{\"c\":\"woxica \",\"o\":0.4},{\"c\":\"fero\",\"o\":0.8}]},{\"ts\":18.0,\"te\":21.0,\"l\":[{\"c\":\"keric \",\"o\":0.0},{\"c\":\"sohu \",\"o\":0.4},{\"c\":\"peduf\",\"o\":0.8}]}]"
+                          }
+                        }
+                      }
+                    },
+                    "track.subtitles.get": {
+                      "message": {
+                        "body": {
+                          "subtitle_list": [
+                            {
+                              "subtitle": {
+                                "subtitle_body": "[00:10.00]Wob gopini den\n[00:14.00]Tefe woxica fero\n[00:18.00]Gogoh vudob wiya"
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+        """.trimIndent()
+
+        val detailed = LyricsCatalogResolver.parseMusixmatchMacroDetailed(decoyRichsyncJson, plan, trackDurationSec = 200)
+        assertNull(detailed.candidate)
+        assertEquals(LyricsCatalogResolver.MusixmatchMacroRejection.DECOY_LYRICS, detailed.rejection)
+        assertNull(
+            LyricsCatalogResolver.parseMusixmatchMacroResponse(
+                decoyRichsyncJson,
+                plan,
+                trackDurationSec = 200,
+                fallbackHyp = plan.hypotheses.first()
+            )
+        )
+    }
 }
 

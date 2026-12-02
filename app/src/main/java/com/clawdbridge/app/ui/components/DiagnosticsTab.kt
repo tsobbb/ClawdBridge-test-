@@ -1349,6 +1349,7 @@ private fun LyricsDiagnosticEntryRow(entry: LyricsProviderDiagnosticEntry) {
         LyricsDiagnosticStatus.NOT_FOUND -> TextMuted
         LyricsDiagnosticStatus.RATE_LIMITED -> SemanticAmber
         LyricsDiagnosticStatus.BLOCKED,
+        LyricsDiagnosticStatus.UNAVAILABLE_ANTIBOT,
         LyricsDiagnosticStatus.DEAD_OR_MISSING,
         LyricsDiagnosticStatus.NETWORK_ERROR -> SemanticCoral
     }
